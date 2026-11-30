@@ -28,14 +28,14 @@ def reference(
     inp, row_id_map, merging_probs, num_tokens, num_experts, hidden_size, pad_offsets
 ):
     try:
-        from transformer_engine.pytorch.permutation import moe_unpermute
+        from megatron.core.transformer.moe.moe_utils import unpermute
 
-        return moe_unpermute(
+        return unpermute(
             inp,
             row_id_map,
-            merging_probs=merging_probs,
             restore_shape=torch.Size((num_tokens, hidden_size)),
-            map_type="mask",
+            probs=merging_probs,
+            fused=True,
             pad_offsets=pad_offsets,
         )
     except Exception:
