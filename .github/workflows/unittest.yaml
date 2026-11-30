@@ -119,15 +119,16 @@ jobs:
         with:
           script: |
             if (context.eventName !== 'pull_request') {
-              return '[]';
+              return [];
             }
             const { data: labels } = await github.rest.issues.listLabelsOnIssue({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.payload.pull_request.number,
             });
-            console.log('Labels:', labels.map(label => label.name));
-            return JSON.stringify(labels.map(label => label.name));
+            const names = labels.map(label => label.name);
+            console.log('Labels:', names);
+            return names;
 
       # What to test: the operators this diff touches, or everything when the
       # diff cannot be mapped (push, manual runs) -- and run_gpu=false for a
