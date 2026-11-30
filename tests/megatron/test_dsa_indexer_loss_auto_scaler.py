@@ -190,6 +190,30 @@ def _compare(actual, expected):
         assert_equal(got, wanted)
 
 
+def _observe_correctness(args):
+    if flag_train.vendor_name == "nvidia":
+        try:
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                DSAIndexerLossAutoScaler,
+            )
+        except ImportError:
+            pass
+        else:
+            output, loss, scale = args
+            previous_scale = DSAIndexerLossAutoScaler.main_loss_backward_scale
+            DSAIndexerLossAutoScaler.main_loss_backward_scale = args[2].detach()
+            try:
+                return _observe(
+                    lambda output, loss, _scale: DSAIndexerLossAutoScaler.apply(
+                        output, loss
+                    ),
+                    args,
+                )
+            finally:
+                DSAIndexerLossAutoScaler.main_loss_backward_scale = previous_scale
+    return _observe(reference, args)
+
+
 @pytest.mark.dsa_indexer_loss_auto_scaler
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -199,7 +223,7 @@ def test_dsa_indexer_loss_auto_scaler(case, dtype):
             flag_train.megatron.dsa_indexer_loss_auto_scaler,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _observe_correctness(make_inputs(case, dtype, flag_train.device)),
     )
 
 
