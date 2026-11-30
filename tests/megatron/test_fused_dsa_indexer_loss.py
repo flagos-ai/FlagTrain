@@ -23,7 +23,15 @@ import pytest
 import torch
 
 import flag_train
+from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_close, assert_equal
+
+try:
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        FusedDSAIndexerLoss,
+    )
+except (ImportError, OSError):
+    FusedDSAIndexerLoss = None
 
 
 def _is_ppu(tensor):
@@ -41,7 +49,7 @@ def _ppu_teacher_scores(query, key):
     return torch.stack(scores).reshape(batch, heads, sq, sk)
 
 
-def reference(
+def _torch_reference(
     q,
     weights,
     k,
@@ -156,6 +164,20 @@ def reference(
         )
     )
     return ids, rows.sum() * loss_coeff / denominator
+
+
+class _SingleRank:
+    def size(self):
+        return 1
+
+
+_PROCESS_GROUPS = SimpleNamespace(tp=_SingleRank())
+
+
+def reference(*args):
+    if FusedDSAIndexerLoss is None:
+        return _torch_reference(*args)
+    return FusedDSAIndexerLoss.apply(*args[:10], _PROCESS_GROUPS)
 
 
 OP_NAME = "fused_dsa_indexer_loss"
@@ -345,37 +367,21 @@ def _compare(actual, expected):
             assert_equal(got, wanted)
 
 
-class _SingleRank:
-    def size(self):
-        return 1
-
-
-def _correctness_reference(*args):
-    if flag_train.vendor_name == "nvidia":
-        try:
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                FusedDSAIndexerLoss,
-            )
-        except ImportError:
-            pass
-        else:
-            return FusedDSAIndexerLoss.apply(
-                *args[:10], SimpleNamespace(tp=_SingleRank())
-            )
-    return reference(*args)
+def _candidate(ref):
+    return select_candidate(flag_train.megatron.fused_dsa_indexer_loss, ref, OP_NAME)
 
 
 @pytest.mark.fused_dsa_indexer_loss
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_dsa_indexer_loss(case, dtype):
-    expected_fn = reference if case.correctness_only else _correctness_reference
+    ref = _torch_reference if case.correctness_only else reference
     _compare(
         _observe(
-            flag_train.megatron.fused_dsa_indexer_loss,
+            _candidate(ref),
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
+        _observe(ref, make_inputs(case, dtype, flag_train.device)),
     )
 
 
@@ -384,10 +390,10 @@ def test_fused_dsa_indexer_loss(case, dtype):
 def test_fused_dsa_indexer_loss_review_regressions(case):
     _compare(
         _observe(
-            flag_train.megatron.fused_dsa_indexer_loss,
+            _candidate(_torch_reference),
             _review_inputs(case, flag_train.device),
         ),
-        _observe(reference, _review_inputs(case, flag_train.device)),
+        _observe(_torch_reference, _review_inputs(case, flag_train.device)),
     )
 
 
@@ -397,8 +403,8 @@ def test_fused_dsa_indexer_loss_packed_cpu_metadata():
     for index in (10, 11, 12):
         args[index] = args[index].cpu()
     _compare(
-        _observe(flag_train.megatron.fused_dsa_indexer_loss, args),
-        _observe(reference, args),
+        _observe(_candidate(_torch_reference), args),
+        _observe(_torch_reference, args),
     )
 
 
@@ -411,7 +417,7 @@ def test_fused_dsa_indexer_loss_wide_context():
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.float64)
-        indices, loss = flag_train.megatron.fused_dsa_indexer_loss(
+        indices, loss = _candidate(_torch_reference)(
             q, q[..., 0], k, q.clone(), k.unsqueeze(2).clone(), 1.0, 1, 1.0
         )
     finally:
@@ -428,8 +434,8 @@ def test_fused_dsa_indexer_loss_boolean_cpu_valid_rows():
     args[13] = torch.ones(17, dtype=torch.int32)
     args[13][:2] = torch.tensor([0, 2], dtype=torch.int32)
     _compare(
-        _observe(flag_train.megatron.fused_dsa_indexer_loss, args),
-        _observe(reference, args),
+        _observe(_candidate(_torch_reference), args),
+        _observe(_torch_reference, args),
     )
 
 
@@ -438,7 +444,7 @@ def test_fused_dsa_indexer_loss_boolean_cpu_valid_rows():
 def test_fused_dsa_indexer_loss_normalizes_external_lse(dtype):
     args = list(_review_inputs("underflow-lse", flag_train.device))
     args[-1] = args[-1].to(dtype)
-    actual = flag_train.megatron.fused_dsa_indexer_loss(*args)
-    expected = reference(*args)
+    actual = _candidate(_torch_reference)(*args)
+    expected = _torch_reference(*args)
     _compare(actual, expected)
     assert actual[1].dtype == torch.float32
