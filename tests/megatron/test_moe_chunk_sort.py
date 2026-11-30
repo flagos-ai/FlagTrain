@@ -185,16 +185,30 @@ def _compare(actual, expected):
         assert_equal(got, wanted)
 
 
+def _correctness_reference(*args):
+    if flag_train.vendor_name == "nvidia":
+        try:
+            from transformer_engine.pytorch.permutation import (
+                moe_chunk_sort_forward as native_reference,
+            )
+        except ImportError:
+            pass
+        else:
+            return native_reference(*args)
+    return reference(*args)
+
+
 @pytest.mark.moe_chunk_sort
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_moe_chunk_sort(case, dtype):
+    expected_fn = reference if case.correctness_only else _correctness_reference
     _compare(
         _observe(
             flag_train.megatron.moe_chunk_sort,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
     )
 
 
