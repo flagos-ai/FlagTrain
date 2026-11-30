@@ -16,6 +16,7 @@
 """Test the moe_aux_loss_auto_scaler_backward operator against its Torch reference."""
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -156,16 +157,34 @@ def _compare(actual, expected):
         assert_equal(got, wanted)
 
 
+def _correctness_reference(grad_output, aux_loss, loss_scale):
+    if flag_train.vendor_name == "nvidia":
+        try:
+            from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+        except ImportError:
+            pass
+        else:
+            ctx = SimpleNamespace(saved_tensors=(aux_loss,))
+            previous_scale = MoEAuxLossAutoScaler.main_loss_backward_scale
+            MoEAuxLossAutoScaler.main_loss_backward_scale = loss_scale.detach()
+            try:
+                return MoEAuxLossAutoScaler.backward(ctx, grad_output)
+            finally:
+                MoEAuxLossAutoScaler.main_loss_backward_scale = previous_scale
+    return reference(grad_output, aux_loss, loss_scale)
+
+
 @pytest.mark.moe_aux_loss_auto_scaler_backward
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_moe_aux_loss_auto_scaler_backward(case, dtype):
+    expected_fn = reference if case.correctness_only else _correctness_reference
     _compare(
         _observe(
             flag_train.megatron.moe_aux_loss_auto_scaler_backward,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
     )
 
 
