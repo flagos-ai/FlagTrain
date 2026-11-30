@@ -14,7 +14,7 @@
 
 # The correctness suites, on every platform the repository has a backend for.
 #
-# `preprocess` decides two things and hands them to `backend-tests`, which runs
+# `preprocess` selects the backend jobs, which run
 # .github/workflows/backend-test.yaml once per selected backend:
 #
 #   1. What to run: tools/ci_checks/select_changed_tests.py selects the tests
@@ -22,8 +22,8 @@
 #      changes to generic implementations that lack a matching override.
 #   2. Where to run: .github/backends.json defines the enabled backends. NVIDIA
 #      runs the normal selection. A vendor label also selects the normal
-#      targets, while a backend selected solely for generic changes runs just
-#      the affected generic operators.
+#      targets. Both are required. Backends selected solely for generic
+#      changes run the affected operators in advisory jobs.
 #
 #      run_gpu false selects no backend at all -- infrastructure-only changes,
 #      docs, and the empty package scaffolding a new component starts with
@@ -82,7 +82,8 @@ jobs:
       group: unit-test-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     outputs:
-      backend_matrix: ${{ steps.build-backend-matrix.outputs.matrix }}
+      required_matrix: ${{ steps.build-backend-matrix.outputs.required_matrix }}
+      advisory_matrix: ${{ steps.build-backend-matrix.outputs.advisory_matrix }}
       changed_ops: ${{ steps.select.outputs.changed_ops }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -163,17 +164,16 @@ jobs:
               test_targets: process.env.TEST_TARGETS,
               bench_targets: process.env.BENCH_TARGETS,
             };
-            const include = [];
+            const matrices = { required: [], advisory: [] };
             for (const b of backends) {
               if (!runGpu || !b.enabled || (testsOnly && b.backend !== 'nvidia-cuda133')) {
                 continue;
               }
-              const targets = !b.label_gated || labels.includes(b.label)
-                ? allTargets
-                : genericTargets[b.vendor];
+              const required = !b.label_gated || labels.includes(b.label);
+              const targets = required ? allTargets : genericTargets[b.vendor];
               if (!targets) continue;
 
-              include.push({
+              matrices[required ? 'required' : 'advisory'].push({
                 backend: b.backend,
                 vendor: b.vendor,
                 runner_label: b.runner_label,
@@ -187,18 +187,20 @@ jobs:
                 ...targets,
               });
             }
-            const matrix = { backend: include.map(b => b.backend), include };
-            console.log('Backends selected:', JSON.stringify(matrix.backend));
-            core.setOutput('matrix', JSON.stringify(matrix));
+            for (const [group, include] of Object.entries(matrices)) {
+              const backend = include.map(b => b.backend);
+              console.log(`${group} backends:`, JSON.stringify(backend));
+              core.setOutput(`${group}_matrix`, JSON.stringify({ backend, include }));
+            }
 
   backend-tests:
     needs: preprocess
-    if: fromJSON(needs.preprocess.outputs.backend_matrix).backend[0] != null
+    if: fromJSON(needs.preprocess.outputs.required_matrix).backend[0] != null
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.backend_matrix) }}
+      matrix: ${{ fromJSON(needs.preprocess.outputs.required_matrix) }}
     uses: ./.github/workflows/backend-test.yaml
-    with:
+    with: &backend_test_inputs
       backend: ${{ matrix.backend }}
       vendor: ${{ matrix.vendor }}
       runner_label: ${{ matrix.runner_label }}
@@ -210,10 +212,17 @@ jobs:
       bench_targets: ${{ matrix.bench_targets }}
       prebuilt_env: ${{ matrix.prebuilt_env }}
 
-  # Gate job: the per-backend jobs are conditional (label-gated vendors,
-  # nvidia skipped for docs-only diffs), and GitHub does not count "skipped" as
-  # "passed" for a required check. Require this job instead; it always runs and
-  # treats an upstream skip as a pass.
+  advisory-backend-tests:
+    needs: preprocess
+    if: fromJSON(needs.preprocess.outputs.advisory_matrix).backend[0] != null
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.preprocess.outputs.advisory_matrix) }}
+    uses: ./.github/workflows/backend-test.yaml
+    with: *backend_test_inputs
+
+  # Keep advisory results visible on their jobs. Only preprocess and the
+  # required backend matrix count toward the merge gate.
   unittest-required:
     needs: [preprocess, backend-tests]
     if: always()

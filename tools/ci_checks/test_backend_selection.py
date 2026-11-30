@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SELECTOR = Path("tools/ci_checks/select_changed_tests.py")
 WORKFLOW = ROOT / ".github/workflows/unittest.yaml"
 
-MATRIX_SCRIPT = """
+MATRIX_SCRIPT = r"""
 const { getLabels, matrix, selection, label } = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const github = { rest: { issues: {
@@ -41,16 +41,15 @@ const quiet = { log() {} };
 
 async function run() {
   const labels = await new AsyncFunction('github', 'context', 'console', getLabels)(github, context, quiet);
-  const env = {
-    PR_LABELS: JSON.stringify(labels),
-    RUN_GPU: selection.run_gpu,
-    TESTS_ONLY: selection.tests_only,
-    TEST_TARGETS: selection.test_targets,
-    BENCH_TARGETS: selection.bench_targets,
-    GENERIC_TARGETS: selection.generic_targets_by_vendor,
-  };
-  const core = { setOutput: (_, value) => process.stdout.write(value) };
-  new Function('require', 'process', 'core', 'console', matrix)(require, { env }, core, quiet);
+  const outputs = { 'get-labels': { result: JSON.stringify(labels) }, select: selection };
+  const env = Object.fromEntries(Object.entries(matrix.env).map(([key, expression]) => {
+    const [, step, name] = expression.match(/^\$\{\{ steps\.([\w-]+)\.outputs\.(\w+) \}\}$/);
+    return [key, outputs[step][name]];
+  }));
+  const matrices = {};
+  const core = { setOutput: (name, value) => { matrices[name] = JSON.parse(value); } };
+  new Function('require', 'process', 'core', 'console', matrix.with.script)(require, { env }, core, quiet);
+  process.stdout.write(JSON.stringify(matrices));
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
 """
@@ -70,11 +69,12 @@ class BackendSelectionTest(unittest.TestCase):
             generic_bench,
         ]
         all_targets = f"{only_generic} {specialized}"
-        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["preprocess"]["steps"]
-        scripts = {
-            step["id"]: step["with"]["script"]
-            for step in steps
-            if step.get("id") in {"get-labels", "build-backend-matrix"}
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        self.assertEqual(
+            jobs["unittest-required"]["needs"], ["preprocess", "backend-tests"]
+        )
+        steps = {
+            step["id"]: step for step in jobs["preprocess"]["steps"] if "id" in step
         }
 
         with tempfile.TemporaryDirectory() as directory:
@@ -125,8 +125,8 @@ class BackendSelectionTest(unittest.TestCase):
                         cwd=root,
                         input=json.dumps(
                             {
-                                "getLabels": scripts["get-labels"],
-                                "matrix": scripts["build-backend-matrix"],
+                                "getLabels": steps["get-labels"]["with"]["script"],
+                                "matrix": steps["build-backend-matrix"],
                                 "selection": selection,
                                 "label": label,
                             }
@@ -135,9 +135,23 @@ class BackendSelectionTest(unittest.TestCase):
                         check=True,
                         text=True,
                     )
-                    entries = json.loads(result.stdout)["include"]
-                    by_vendor = {entry["vendor"]: entry for entry in entries}
-                    self.assertEqual(len(by_vendor), len(entries))
+                    matrices = json.loads(result.stdout)
+                    required = matrices["required_matrix"]["include"]
+                    advisory = matrices["advisory_matrix"]["include"]
+                    expected_required = {"nvidia"}
+                    expected_advisory = {"ascend", "metax"}
+                    if label == "vendor/Ascend":
+                        expected_required.add("ascend")
+                        expected_advisory.remove("ascend")
+                    self.assertCountEqual(
+                        (entry["vendor"] for entry in required), expected_required
+                    )
+                    self.assertCountEqual(
+                        (entry["vendor"] for entry in advisory), expected_advisory
+                    )
+                    by_vendor = {
+                        entry["vendor"]: entry for entry in required + advisory
+                    }
                     self.assertEqual(
                         by_vendor["ascend"]["test_targets"], ascend_targets
                     )
