@@ -21,10 +21,18 @@ import pytest
 import torch
 
 import flag_train
+from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_close, assert_equal
 
+try:
+    from megatron.core.fusions.fused_mla_yarn_rope_apply import (
+        fused_mla_rope_inplace as _megatron_rope,
+    )
+except (ImportError, OSError):
+    _megatron_rope = None
 
-def reference(
+
+def _torch_reference(
     t,
     cos,
     sin,
@@ -76,6 +84,12 @@ def reference(
     )
     t[..., nope_dim : nope_dim + emb_dim].copy_(value)
     return t
+
+
+def reference(*args):
+    if _megatron_rope is None:
+        return _torch_reference(*args)
+    return _megatron_rope(*args[:6], remove_interleaving=args[10])
 
 
 OP_NAME = "fused_mla_rope_inplace"
@@ -242,30 +256,21 @@ def _compare(actual, expected):
         assert_close(got, wanted, wanted.dtype)
 
 
-def _correctness_reference(*args):
-    if flag_train.vendor_name == "nvidia":
-        try:
-            from megatron.core.fusions.fused_mla_yarn_rope_apply import (
-                fused_mla_rope_inplace as native_reference,
-            )
-        except ImportError:
-            pass
-        else:
-            return native_reference(*args[:6], remove_interleaving=args[10])
-    return reference(*args)
+def _candidate(ref):
+    return select_candidate(flag_train.megatron.fused_mla_rope_inplace, ref, OP_NAME)
 
 
 @pytest.mark.fused_mla_rope_inplace
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_mla_rope_inplace(case, dtype):
-    expected_fn = reference if case.correctness_only else _correctness_reference
+    ref = _torch_reference if case.correctness_only else reference
     _compare(
         _observe(
-            flag_train.megatron.fused_mla_rope_inplace,
+            _candidate(ref),
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
+        _observe(ref, make_inputs(case, dtype, flag_train.device)),
     )
 
 
@@ -274,10 +279,10 @@ def test_fused_mla_rope_inplace(case, dtype):
 def test_fused_mla_rope_inplace_review_regressions(case):
     _compare(
         _observe(
-            flag_train.megatron.fused_mla_rope_inplace,
+            _candidate(_torch_reference),
             _review_inputs(case, flag_train.device),
         ),
-        _observe(reference, _review_inputs(case, flag_train.device)),
+        _observe(_torch_reference, _review_inputs(case, flag_train.device)),
     )
 
 
@@ -288,7 +293,7 @@ def test_mla_backward(remove_interleaving):
     args[10] = remove_interleaving
     x = args[0].requires_grad_()
     args[0] = x * 1
-    out = flag_train.megatron.fused_mla_rope_inplace(*args)
+    out = _candidate(_torch_reference)(*args)
     (grad,) = torch.autograd.grad(out[..., 0].sum(), x)
     expected = torch.zeros_like(x)
     expected[..., 1] = -1
