@@ -23,19 +23,37 @@ import torch
 import flag_train
 from flag_train.testing import assert_close, assert_equal
 
+try:
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossAutoScaler,
+    )
+except (ImportError, OSError):
+    DSAIndexerLossAutoScaler = None
+
 
 class _DSAScaler(torch.autograd.Function):
     @staticmethod
     def forward(ctx, output, indexer_loss, loss_scale):
-        ctx.save_for_backward(indexer_loss)
-        # Saving this buffer with save_for_backward would prohibit a later update.
+        # Read the live scale during this graph's backward.
         ctx.scale = loss_scale.detach()
+        if DSAIndexerLossAutoScaler is not None:
+            return DSAIndexerLossAutoScaler.forward(ctx, output, indexer_loss)
+        ctx.save_for_backward(indexer_loss)
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
-        (loss,) = ctx.saved_tensors
-        return grad_output, torch.ones_like(loss) * ctx.scale.to(loss.device), None
+        if DSAIndexerLossAutoScaler is None:
+            (loss,) = ctx.saved_tensors
+            return grad_output, torch.ones_like(loss) * ctx.scale.to(loss.device), None
+
+        previous_scale = DSAIndexerLossAutoScaler.main_loss_backward_scale
+        DSAIndexerLossAutoScaler.main_loss_backward_scale = ctx.scale
+        try:
+            grad_output, grad_loss = DSAIndexerLossAutoScaler.backward(ctx, grad_output)
+            return grad_output, grad_loss, None
+        finally:
+            DSAIndexerLossAutoScaler.main_loss_backward_scale = previous_scale
 
 
 def reference(output, indexer_loss, loss_scale):
@@ -190,30 +208,6 @@ def _compare(actual, expected):
         assert_equal(got, wanted)
 
 
-def _observe_correctness(args):
-    if flag_train.vendor_name == "nvidia":
-        try:
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                DSAIndexerLossAutoScaler,
-            )
-        except ImportError:
-            pass
-        else:
-            output, loss, scale = args
-            previous_scale = DSAIndexerLossAutoScaler.main_loss_backward_scale
-            DSAIndexerLossAutoScaler.main_loss_backward_scale = args[2].detach()
-            try:
-                return _observe(
-                    lambda output, loss, _scale: DSAIndexerLossAutoScaler.apply(
-                        output, loss
-                    ),
-                    args,
-                )
-            finally:
-                DSAIndexerLossAutoScaler.main_loss_backward_scale = previous_scale
-    return _observe(reference, args)
-
-
 @pytest.mark.dsa_indexer_loss_auto_scaler
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -223,7 +217,7 @@ def test_dsa_indexer_loss_auto_scaler(case, dtype):
             flag_train.megatron.dsa_indexer_loss_auto_scaler,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe_correctness(make_inputs(case, dtype, flag_train.device)),
+        _observe(reference, make_inputs(case, dtype, flag_train.device)),
     )
 
 
