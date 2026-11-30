@@ -27,6 +27,7 @@ by (component, filename stem):
     src/flag_train/runtime/backend/_<v>/<component>/<op>.py   -> component/op
     tests/<component>/test_<op>.py                            -> component/op
     benchmark/<component>/test_<op>.py                        -> component/op
+    benchmark/<component>/test_<op>_benchmark.py              -> component/op
 
 A component is an operator namespace -- ``deepspeed``, ``megatron`` and
 ``transformer_engine`` today -- discovered as a package under
@@ -46,6 +47,8 @@ Outputs (written to GITHUB_OUTPUT when present, otherwise printed):
                   ``tests/``; the caller uses it to run just the nvidia
                   backend, because a test edit exercises the generic operator
                   and none of the vendor kernels
+    generic_targets_by_vendor  JSON pytest targets for changed generic
+                  operators without a matching vendor implementation
 
 Decision matrix:
 
@@ -64,6 +67,7 @@ file maps to the operator by itself.
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -74,6 +78,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 SRC_DIR = ROOT / "src" / "flag_train"
 TESTS_ROOT = ROOT / "tests"
 BENCH_ROOT = ROOT / "benchmark"
+BACKEND_ROOT = SRC_DIR / "runtime" / "backend"
 
 DOC_RE = re.compile(r"\.(md|rst)$|^docs/")
 # Backend packages that mirror a generic component; keep in sync with
@@ -105,9 +110,8 @@ def components() -> list[str]:
 def operator_inventory() -> dict[str, list[str]]:
     """Map component -> the operators its generic implementations define.
 
-    The generic implementations are the NVIDIA ones, and every operator there
-    has a corresponding ``tests/<component>/test_<op>.py``; this stays in sync
-    automatically as operators are added, so nothing here is hard-coded.
+    The generic implementations are used by NVIDIA and by other backends
+    without specializations. Each operator maps to a test by filename.
     """
     return {
         comp: sorted(
@@ -131,15 +135,21 @@ def git_diff_files(base: str, head: str) -> list[str]:
         return []
 
 
-def existing_paths(ops: set[tuple[str, str]], kind: str) -> list[str]:
+def existing_paths(
+    ops: set[tuple[str, str]], kind: str, *, warn_missing: bool = True
+) -> list[str]:
     """Relative pytest paths that exist for the given (component, op) pairs."""
     base = TESTS_ROOT if kind == "test" else BENCH_ROOT
     paths = []
     for comp, op in sorted(ops):
         path = base / comp / f"test_{op}.py"
-        if path.exists():
+        if kind == "bench" and not path.is_file():
+            alternate = path.with_stem(f"{path.stem}_benchmark")
+            if alternate.is_file():
+                path = alternate
+        if path.is_file():
             paths.append(str(path.relative_to(ROOT)))
-        else:
+        elif warn_missing:
             print(
                 f"::warning::{kind} file {path.relative_to(ROOT)} for changed "
                 f"operator '{comp}/{op}' does not exist; skipping it",
@@ -192,6 +202,8 @@ def decide(
                 # to no operator, so it selects nothing to run.
                 continue
             comp, stem = m.group(1), m.group(2)
+            if path.startswith("benchmark/") and stem not in inventory.get(comp, []):
+                stem = stem.removesuffix("_benchmark")
 
         # An __init__ is the export surface, not an operator: on its own it
         # selects nothing. When it accompanies an operator file (the usual
@@ -221,6 +233,45 @@ def decide(
 
     changed_ops = " ".join(f"{comp}/{op}" for comp, op in sorted(ops))
     return "true", test_targets, bench_targets, changed_ops
+
+
+def generic_targets_by_vendor(
+    changed: list[str], inventory: dict[str, list[str]], test_targets: str
+) -> dict[str, dict[str, str]]:
+    """Select changed generic operators for vendors without an override file."""
+    test_paths = set(test_targets.split())
+    generic_ops = set()
+    for path in changed:
+        match = GENERIC_OP_RE.fullmatch(path)
+        if match:
+            component, op = match.groups()
+            if (
+                not op.startswith("_")
+                and f"tests/{component}/test_{op}.py" in test_paths
+            ):
+                generic_ops.add((component, op))
+
+    if not generic_ops:
+        return {}
+
+    backends = json.loads((ROOT / ".github" / "backends.json").read_text())
+    targets = {}
+    for backend in backends:
+        vendor = backend["vendor"]
+        vendor_root = BACKEND_ROOT / f"_{vendor}"
+        ops = {
+            (component, op)
+            for component, op in generic_ops
+            if not (vendor_root / component / f"{op}.py").is_file()
+        }
+        if ops:
+            targets[vendor] = {
+                "test_targets": " ".join(existing_paths(ops, "test")),
+                "bench_targets": " ".join(
+                    existing_paths(ops, "bench", warn_missing=False)
+                ),
+            }
+    return targets
 
 
 def emit(name: str, value: str) -> None:
@@ -253,10 +304,12 @@ def main() -> None:
     if not changed:
         changed = git_diff_files(args.base, args.head)
 
+    inventory = operator_inventory()
     run_gpu, test_targets, bench_targets, changed_ops = decide(
-        args.event_name, changed, operator_inventory()
+        args.event_name, changed, inventory
     )
     tests_only = is_tests_only(changed)
+    generic_targets = generic_targets_by_vendor(changed, inventory, test_targets)
 
     print(f"event={args.event_name}")
     print(f"changed files ({len(changed)}): {', '.join(changed[:10]) or '<none>'}")
@@ -271,6 +324,7 @@ def main() -> None:
     emit("bench_targets", bench_targets)
     emit("changed_ops", changed_ops)
     emit("tests_only", "true" if tests_only else "false")
+    emit("generic_targets_by_vendor", json.dumps(generic_targets))
 
 
 if __name__ == "__main__":
