@@ -23,8 +23,14 @@ import torch
 import torch.nn.functional as F
 
 import flag_train
+from flag_train.reference_candidate import select_candidate
 from flag_train.runtime import torch_device_fn
 from flag_train.testing import assert_close, assert_equal
+
+try:
+    from transformer_engine.pytorch.module.grouped_linear import GroupedLinear
+except (ImportError, OSError):
+    GroupedLinear = None
 
 
 def _is_ppu(tensor):
@@ -48,7 +54,7 @@ def _ppu_linear(inp, weight, bias):
     return result.to(inp.dtype)
 
 
-def reference(inp, m_splits, weights, biases=None):
+def _torch_reference(inp, m_splits, weights, biases=None):
     if inp.dtype == torch.float32:
         inp, weights = _tf32_rne(inp), _tf32_rne(weights)
     if isinstance(m_splits, torch.Tensor):
@@ -61,6 +67,41 @@ def reference(inp, m_splits, weights, biases=None):
             for i, chunk in enumerate(chunks)
         ]
     )
+
+
+@torch.no_grad()
+def make_reference_module(inp, m_splits, weights, biases=None):
+    # The FP32 candidate follows the Torch reference's TF32 rounding.
+    if GroupedLinear is None or inp.dtype == torch.float32:
+        return None
+    options = (
+        {"use_grouped_tensor": False}
+        if "use_grouped_tensor" in signature(GroupedLinear).parameters
+        else {}
+    )
+    module = GroupedLinear(
+        num_gemms=len(weights),
+        in_features=inp.size(-1),
+        out_features=weights.size(1),
+        bias=biases is not None,
+        params_dtype=inp.dtype,
+        device=inp.device,
+        **options,
+    ).eval()
+    for i, weight in enumerate(weights):
+        getattr(module, f"weight{i}").copy_(weight)
+        if biases is not None:
+            getattr(module, f"bias{i}").copy_(biases[i])
+    return module
+
+
+@torch.no_grad()
+def reference(inp, m_splits, weights, biases=None, *, module=None):
+    if module is None:
+        module = make_reference_module(inp, m_splits, weights, biases)
+    if module is None:
+        return _torch_reference(inp, m_splits, weights, biases)
+    return module(inp, m_splits)
 
 
 OP_NAME = "grouped_linear"
@@ -194,48 +235,21 @@ def _compare(actual, expected):
         assert_close(got, wanted, wanted.dtype)
 
 
-@torch.no_grad()
-def _correctness_reference(inp, m_splits, weights, biases):
-    # The FP32 candidate rounds inputs to TF32; keep its existing Torch oracle.
-    if flag_train.vendor_name == "nvidia" and inp.dtype != torch.float32:
-        try:
-            from transformer_engine.pytorch.module.grouped_linear import GroupedLinear
-        except ImportError:
-            pass
-        else:
-            options = (
-                {"use_grouped_tensor": False}
-                if "use_grouped_tensor" in signature(GroupedLinear).parameters
-                else {}
-            )
-            module = GroupedLinear(
-                num_gemms=len(weights),
-                in_features=inp.size(-1),
-                out_features=weights.size(1),
-                bias=biases is not None,
-                params_dtype=inp.dtype,
-                device=inp.device,
-                **options,
-            ).eval()
-            for i, weight in enumerate(weights):
-                getattr(module, f"weight{i}").copy_(weight)
-                if biases is not None:
-                    getattr(module, f"bias{i}").copy_(biases[i])
-            return module(inp, m_splits)
-    return reference(inp, m_splits, weights, biases)
+def _candidate(ref):
+    return select_candidate(flag_train.megatron.grouped_linear, ref, OP_NAME)
 
 
 @pytest.mark.grouped_linear
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_grouped_linear(case, dtype):
-    expected_fn = reference if case.correctness_only else _correctness_reference
+    ref = _torch_reference if case.correctness_only else reference
     _compare(
         _observe(
-            flag_train.megatron.grouped_linear,
+            _candidate(ref),
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
+        _observe(ref, make_inputs(case, dtype, flag_train.device)),
     )
 
 
@@ -243,16 +257,14 @@ def test_grouped_linear(case, dtype):
 @pytest.mark.parametrize("case", ("strided-splits-and-activation",))
 def test_grouped_linear_review_regressions(case):
     _compare(
-        _observe(
-            flag_train.megatron.grouped_linear, _review_inputs(case, flag_train.device)
-        ),
-        _observe(reference, _review_inputs(case, flag_train.device)),
+        _observe(_candidate(_torch_reference), _review_inputs(case, flag_train.device)),
+        _observe(_torch_reference, _review_inputs(case, flag_train.device)),
     )
 
 
 @pytest.mark.grouped_linear
 def test_grouped_linear_large_row_offset():
-    candidate = flag_train.megatron.grouped_linear
+    candidate = _candidate(_torch_reference)
     device = torch.device(flag_train.device)
     try:
         free_memory, _ = torch_device_fn.mem_get_info(device)
@@ -278,8 +290,8 @@ def test_grouped_linear_switch_split_dtype(first_dtype, second_dtype, host_split
     device = flag_train.device
     inp = torch.arange(128, dtype=torch.float32, device=device).reshape(8, 16)
     weights = torch.ones((2, 4, 16), device=device)
-    fn = flag_train.megatron.grouped_linear
+    fn = _candidate(_torch_reference)
     splits_device = "cpu" if host_splits else device
     for dtype in (first_dtype, second_dtype):
         args = (inp, torch.tensor([3, 5], dtype=dtype, device=splits_device), weights)
-        _compare(_observe(fn, args), _observe(reference, args))
+        _compare(_observe(fn, args), _observe(_torch_reference, args))

@@ -25,11 +25,19 @@ from tests.megatron.test_grouped_linear import (
     DTYPES,
     OP_NAME,
     make_inputs,
+    make_reference_module,
     reference,
 )
 
 
 class OperatorBenchmark(GenericBenchmark):
+    def get_latency(self, op, *args, _reference_candidate=False, **kwargs):
+        if op is reference or _reference_candidate:
+            kwargs["module"] = make_reference_module(*args, **kwargs)
+        return super().get_latency(
+            op, *args, _reference_candidate=_reference_candidate, **kwargs
+        )
+
     def set_more_shapes(self):
         return []
 
