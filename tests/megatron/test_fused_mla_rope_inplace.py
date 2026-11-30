@@ -242,16 +242,30 @@ def _compare(actual, expected):
         assert_close(got, wanted, wanted.dtype)
 
 
+def _correctness_reference(*args):
+    if flag_train.vendor_name == "nvidia":
+        try:
+            from megatron.core.fusions.fused_mla_yarn_rope_apply import (
+                fused_mla_rope_inplace as native_reference,
+            )
+        except ImportError:
+            pass
+        else:
+            return native_reference(*args[:6], remove_interleaving=args[10])
+    return reference(*args)
+
+
 @pytest.mark.fused_mla_rope_inplace
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_mla_rope_inplace(case, dtype):
+    expected_fn = reference if case.correctness_only else _correctness_reference
     _compare(
         _observe(
             flag_train.megatron.fused_mla_rope_inplace,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
     )
 
 
