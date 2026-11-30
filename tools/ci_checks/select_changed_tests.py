@@ -135,12 +135,10 @@ def git_diff_files(base: str, head: str) -> list[str]:
         return []
 
 
-def existing_paths(
-    ops: set[tuple[str, str]], kind: str, *, warn_missing: bool = True
-) -> list[str]:
-    """Relative pytest paths that exist for the given (component, op) pairs."""
+def existing_paths(ops: set[tuple[str, str]], kind: str) -> dict[tuple[str, str], str]:
+    """Resolve the pytest path for each changed operator that has one."""
     base = TESTS_ROOT if kind == "test" else BENCH_ROOT
-    paths = []
+    paths = {}
     for comp, op in sorted(ops):
         path = base / comp / f"test_{op}.py"
         if kind == "bench" and not path.is_file():
@@ -148,8 +146,8 @@ def existing_paths(
             if alternate.is_file():
                 path = alternate
         if path.is_file():
-            paths.append(str(path.relative_to(ROOT)))
-        elif warn_missing:
+            paths[comp, op] = str(path.relative_to(ROOT))
+        else:
             print(
                 f"::warning::{kind} file {path.relative_to(ROOT)} for changed "
                 f"operator '{comp}/{op}' does not exist; skipping it",
@@ -171,28 +169,29 @@ def is_tests_only(changed: list[str]) -> bool:
 
 def decide(
     event: str, changed: list[str], inventory: dict[str, list[str]]
-) -> tuple[str, str, str, str]:
-    """Return (run_gpu, test_targets, bench_targets, changed_ops)."""
+) -> tuple[str, str, str, str, dict[str, dict[str, str]]]:
+    """Return the global selection and additional generic targets per vendor."""
     # Anything that is not a pull request has no base to scope against, and a
     # merge to main/dev must exercise every operator anyway: run everything.
     if event != "pull_request":
-        return "true", "__ALL__", "__ALL__", "all"
+        return "true", "__ALL__", "__ALL__", "all", {}
 
     # No diff computed: fail open, run everything.
     if not changed:
-        return "true", "__ALL__", "__ALL__", "all"
+        return "true", "__ALL__", "__ALL__", "all", {}
 
     ops: set[tuple[str, str]] = set()
-    docs = 0
+    generic_ops: set[tuple[str, str]] = set()
 
     for path in changed:
         if DOC_RE.search(path):
-            docs += 1
             continue
 
         m = GENERIC_OP_RE.match(path)
         if m and m.group(1) in inventory:
-            comp, stem = m.group(1), m.group(2)
+            comp, stem = m.groups()
+            if stem in inventory[comp] and not stem.startswith("_"):
+                generic_ops.add((comp, stem))
         else:
             m = VENDOR_OP_RE.match(path) or TEST_RE.match(path) or BENCH_RE.match(path)
             if not m:
@@ -212,46 +211,39 @@ def decide(
             continue
         ops.add((comp, stem))
 
-    # A change whose non-doc files are all absent -> docs-only -> skip.
-    if len(changed) - docs == 0:
-        return "false", "", "", ""
-
-    # Nothing maps to a concrete operator (infrastructure-only change, an
+    # Nothing maps to a concrete operator (docs or infrastructure changes, an
     # __init__-only edit, or the empty package scaffolding a new component
     # starts with): run nothing. FlagGems' test-op.sh does the same -- it exits
     # 0 when it selected no test, benchmark or operator marker.
     if not ops:
-        return "false", "", "", ""
+        return "false", "", "", "", {}
 
-    test_targets = " ".join(existing_paths(ops, "test"))
-    bench_targets = " ".join(existing_paths(ops, "bench"))
-    if not test_targets:
+    test_paths = existing_paths(ops, "test")
+    bench_paths = existing_paths(ops, "bench")
+    if not test_paths:
         # The touched operators have no functional test file (yet), so there is
         # nothing to scope to. Running everything instead would contradict the
         # mapping; do what FlagGems does when no test matches and run nothing.
-        return "false", "", "", ""
+        return "false", "", "", "", {}
 
     changed_ops = " ".join(f"{comp}/{op}" for comp, op in sorted(ops))
-    return "true", test_targets, bench_targets, changed_ops
+    return (
+        "true",
+        " ".join(test_paths.values()),
+        " ".join(bench_paths.values()),
+        changed_ops,
+        generic_targets_by_vendor(generic_ops, test_paths, bench_paths),
+    )
 
 
 def generic_targets_by_vendor(
-    changed: list[str], inventory: dict[str, list[str]], test_targets: str
+    generic_ops: set[tuple[str, str]],
+    test_paths: dict[tuple[str, str], str],
+    bench_paths: dict[tuple[str, str], str],
 ) -> dict[str, dict[str, str]]:
     """Select changed generic operators for vendors without an override file."""
-    test_paths = set(test_targets.split())
-    generic_ops = set()
-    for path in changed:
-        match = GENERIC_OP_RE.fullmatch(path)
-        if match:
-            component, op = match.groups()
-            if (
-                not op.startswith("_")
-                and f"tests/{component}/test_{op}.py" in test_paths
-            ):
-                generic_ops.add((component, op))
-
-    if not generic_ops:
+    tested_ops = sorted(generic_ops & test_paths.keys())
+    if not tested_ops:
         return {}
 
     backends = json.loads((ROOT / ".github" / "backends.json").read_text())
@@ -259,16 +251,16 @@ def generic_targets_by_vendor(
     for backend in backends:
         vendor = backend["vendor"]
         vendor_root = BACKEND_ROOT / f"_{vendor}"
-        ops = {
+        ops = [
             (component, op)
-            for component, op in generic_ops
+            for component, op in tested_ops
             if not (vendor_root / component / f"{op}.py").is_file()
-        }
+        ]
         if ops:
             targets[vendor] = {
-                "test_targets": " ".join(existing_paths(ops, "test")),
+                "test_targets": " ".join(test_paths[op] for op in ops),
                 "bench_targets": " ".join(
-                    existing_paths(ops, "bench", warn_missing=False)
+                    bench_paths[op] for op in ops if op in bench_paths
                 ),
             }
     return targets
@@ -304,12 +296,10 @@ def main() -> None:
     if not changed:
         changed = git_diff_files(args.base, args.head)
 
-    inventory = operator_inventory()
-    run_gpu, test_targets, bench_targets, changed_ops = decide(
-        args.event_name, changed, inventory
+    run_gpu, test_targets, bench_targets, changed_ops, generic_targets = decide(
+        args.event_name, changed, operator_inventory()
     )
     tests_only = is_tests_only(changed)
-    generic_targets = generic_targets_by_vendor(changed, inventory, test_targets)
 
     print(f"event={args.event_name}")
     print(f"changed files ({len(changed)}): {', '.join(changed[:10]) or '<none>'}")
