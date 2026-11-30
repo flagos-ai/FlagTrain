@@ -24,11 +24,34 @@ import torch
 import flag_train
 from flag_train.testing import assert_equal
 
+try:
+    from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+except (ImportError, OSError):
+    MoEAuxLossAutoScaler = None
 
-def reference(grad_output, aux_loss, loss_scale=None):
+
+def _torch_reference(grad_output, aux_loss, loss_scale=None):
     if loss_scale is None:
         loss_scale = torch.tensor(1.0, device=aux_loss.device)
     return grad_output, torch.ones_like(aux_loss) * loss_scale
+
+
+def reference(grad_output, aux_loss, loss_scale=None):
+    if (
+        MoEAuxLossAutoScaler is None
+        or aux_loss.ndim != 0
+        or not torch.is_tensor(loss_scale)
+        or loss_scale.ndim != 0
+    ):
+        return _torch_reference(grad_output, aux_loss, loss_scale)
+
+    ctx = SimpleNamespace(saved_tensors=(aux_loss,))
+    previous_scale = MoEAuxLossAutoScaler.main_loss_backward_scale
+    MoEAuxLossAutoScaler.main_loss_backward_scale = loss_scale.detach()
+    try:
+        return MoEAuxLossAutoScaler.backward(ctx, grad_output)
+    finally:
+        MoEAuxLossAutoScaler.main_loss_backward_scale = previous_scale
 
 
 OP_NAME = "moe_aux_loss_auto_scaler_backward"
@@ -157,34 +180,16 @@ def _compare(actual, expected):
         assert_equal(got, wanted)
 
 
-def _correctness_reference(grad_output, aux_loss, loss_scale):
-    if flag_train.vendor_name == "nvidia":
-        try:
-            from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
-        except ImportError:
-            pass
-        else:
-            ctx = SimpleNamespace(saved_tensors=(aux_loss,))
-            previous_scale = MoEAuxLossAutoScaler.main_loss_backward_scale
-            MoEAuxLossAutoScaler.main_loss_backward_scale = loss_scale.detach()
-            try:
-                return MoEAuxLossAutoScaler.backward(ctx, grad_output)
-            finally:
-                MoEAuxLossAutoScaler.main_loss_backward_scale = previous_scale
-    return reference(grad_output, aux_loss, loss_scale)
-
-
 @pytest.mark.moe_aux_loss_auto_scaler_backward
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_moe_aux_loss_auto_scaler_backward(case, dtype):
-    expected_fn = reference if case.correctness_only else _correctness_reference
     _compare(
         _observe(
             flag_train.megatron.moe_aux_loss_auto_scaler_backward,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
+        _observe(reference, make_inputs(case, dtype, flag_train.device)),
     )
 
 
