@@ -16,6 +16,7 @@
 """Test the fused_topk_with_score_function operator against its Torch reference."""
 
 from dataclasses import dataclass
+from inspect import signature
 
 import pytest
 import torch
@@ -267,16 +268,31 @@ def _compare(actual, expected):
             assert_equal(got, wanted)
 
 
+def _correctness_reference(*args):
+    if flag_train.vendor_name == "nvidia":
+        try:
+            from transformer_engine.pytorch.router import (
+                fused_topk_with_score_function as native_reference,
+            )
+        except ImportError:
+            pass
+        else:
+            if "routing_map_format" in signature(native_reference).parameters:
+                return native_reference(*args)
+    return reference(*args)
+
+
 @pytest.mark.fused_topk_with_score_function
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_topk_with_score_function(case, dtype):
+    expected_fn = reference if case.correctness_only else _correctness_reference
     _compare(
         _observe(
             flag_train.megatron.fused_topk_with_score_function,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
     )
 
 
