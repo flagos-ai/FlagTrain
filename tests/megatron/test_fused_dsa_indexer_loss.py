@@ -17,6 +17,7 @@
 
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -344,16 +345,37 @@ def _compare(actual, expected):
             assert_equal(got, wanted)
 
 
+class _SingleRank:
+    def size(self):
+        return 1
+
+
+def _correctness_reference(*args):
+    if flag_train.vendor_name == "nvidia":
+        try:
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                FusedDSAIndexerLoss,
+            )
+        except ImportError:
+            pass
+        else:
+            return FusedDSAIndexerLoss.apply(
+                *args[:10], SimpleNamespace(tp=_SingleRank())
+            )
+    return reference(*args)
+
+
 @pytest.mark.fused_dsa_indexer_loss
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_dsa_indexer_loss(case, dtype):
+    expected_fn = reference if case.correctness_only else _correctness_reference
     _compare(
         _observe(
             flag_train.megatron.fused_dsa_indexer_loss,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
     )
 
 
