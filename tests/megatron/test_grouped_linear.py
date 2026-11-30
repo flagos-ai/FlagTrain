@@ -16,6 +16,7 @@
 """Test the grouped_linear operator against its Torch reference."""
 
 from dataclasses import dataclass
+from inspect import signature
 
 import pytest
 import torch
@@ -193,16 +194,48 @@ def _compare(actual, expected):
         assert_close(got, wanted, wanted.dtype)
 
 
+@torch.no_grad()
+def _correctness_reference(inp, m_splits, weights, biases):
+    # The FP32 candidate rounds inputs to TF32; keep its existing Torch oracle.
+    if flag_train.vendor_name == "nvidia" and inp.dtype != torch.float32:
+        try:
+            from transformer_engine.pytorch.module.grouped_linear import GroupedLinear
+        except ImportError:
+            pass
+        else:
+            options = (
+                {"use_grouped_tensor": False}
+                if "use_grouped_tensor" in signature(GroupedLinear).parameters
+                else {}
+            )
+            module = GroupedLinear(
+                num_gemms=len(weights),
+                in_features=inp.size(-1),
+                out_features=weights.size(1),
+                bias=biases is not None,
+                params_dtype=inp.dtype,
+                device=inp.device,
+                **options,
+            ).eval()
+            for i, weight in enumerate(weights):
+                getattr(module, f"weight{i}").copy_(weight)
+                if biases is not None:
+                    getattr(module, f"bias{i}").copy_(biases[i])
+            return module(inp, m_splits)
+    return reference(inp, m_splits, weights, biases)
+
+
 @pytest.mark.grouped_linear
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_grouped_linear(case, dtype):
+    expected_fn = reference if case.correctness_only else _correctness_reference
     _compare(
         _observe(
             flag_train.megatron.grouped_linear,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
     )
 
 
