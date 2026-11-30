@@ -22,10 +22,11 @@ import pytest
 import torch
 
 import flag_train
+from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_equal
 
 
-def reference(inp, split_sizes, sorted_idxs, probs):
+def _torch_reference(inp, split_sizes, sorted_idxs, probs):
     if not inp.numel():
         reordered = (
             inp.new_empty(0, dtype=torch.float32) if probs is None else probs.clone()
@@ -48,6 +49,14 @@ def reference(inp, split_sizes, sorted_idxs, probs):
         ),
         permutation.argsort().int(),
     )
+
+
+try:
+    from transformer_engine.pytorch.permutation import (
+        moe_chunk_sort_forward as reference,
+    )
+except (ImportError, OSError):
+    reference = _torch_reference
 
 
 OP_NAME = "moe_chunk_sort"
@@ -185,22 +194,18 @@ def _compare(actual, expected):
         assert_equal(got, wanted)
 
 
+def _candidate(ref):
+    return select_candidate(flag_train.megatron.moe_chunk_sort, ref, OP_NAME)
+
+
 @pytest.mark.moe_chunk_sort
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_moe_chunk_sort(case, dtype):
-    ref = reference
-    if not case.correctness_only:
-        try:
-            from transformer_engine.pytorch.permutation import (
-                moe_chunk_sort_forward as ref,
-            )
-        except ImportError:
-            pass
-
+    ref = _torch_reference if case.correctness_only else reference
     _compare(
         _observe(
-            flag_train.megatron.moe_chunk_sort,
+            _candidate(ref),
             make_inputs(case, dtype, flag_train.device),
         ),
         _observe(ref, make_inputs(case, dtype, flag_train.device)),
@@ -211,24 +216,22 @@ def test_moe_chunk_sort(case, dtype):
 @pytest.mark.parametrize("case", ("strided-probabilities",))
 def test_moe_chunk_sort_review_regressions(case):
     _compare(
-        _observe(
-            flag_train.megatron.moe_chunk_sort, _review_inputs(case, flag_train.device)
-        ),
-        _observe(reference, _review_inputs(case, flag_train.device)),
+        _observe(_candidate(_torch_reference), _review_inputs(case, flag_train.device)),
+        _observe(_torch_reference, _review_inputs(case, flag_train.device)),
     )
 
 
 @pytest.mark.moe_chunk_sort
 def test_moe_chunk_sort_offset_and_fresh_empty():
     device = flag_train.device
-    fn = flag_train.megatron.moe_chunk_sort
+    fn = _candidate(_torch_reference)
     splits = torch.tensor([1, 2], device=device, dtype=torch.int32)
     order = torch.tensor([1, 0], device=device, dtype=torch.int32)
     base = torch.arange(3 * 128 + 1, device=device, dtype=torch.float32)
     first = fn(base[:-1].view(3, 128), splits, order, None)
     first[1].resize_(1)
     args = (base[1:].view(3, 128), splits, order, None)
-    _compare(fn(*args), reference(*args))
+    _compare(fn(*args), _torch_reference(*args))
 
 
 @pytest.mark.moe_chunk_sort
@@ -241,5 +244,5 @@ def test_moe_chunk_sort_zero_hidden_width():
         torch.tensor([3.0, 4.0], device=device),
     )
     _compare(
-        _observe(flag_train.megatron.moe_chunk_sort, args), _observe(reference, args)
+        _observe(_candidate(_torch_reference), args), _observe(_torch_reference, args)
     )
