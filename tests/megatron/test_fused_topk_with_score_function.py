@@ -23,7 +23,15 @@ import torch
 import torch.nn.functional as F
 
 import flag_train
+from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_close, assert_equal
+
+try:
+    from transformer_engine.pytorch.router import (
+        fused_topk_with_score_function as _te_topk,
+    )
+except (ImportError, OSError):
+    _te_topk = None
 
 
 def _router_topk(scores, k, use_radix):
@@ -45,7 +53,7 @@ def _router_topk(scores, k, use_radix):
     return scores.gather(-1, indices), indices
 
 
-def reference(
+def _torch_reference(
     logits,
     topk,
     use_pre_softmax,
@@ -100,6 +108,11 @@ def reference(
     return probs.reshape(logits.shape).to(logits.dtype), routes.reshape(
         *leading, routes.size(-1)
     )
+
+
+reference = _torch_reference
+if _te_topk is not None and "routing_map_format" in signature(_te_topk).parameters:
+    reference = _te_topk
 
 
 OP_NAME = "fused_topk_with_score_function"
@@ -268,31 +281,23 @@ def _compare(actual, expected):
             assert_equal(got, wanted)
 
 
-def _correctness_reference(*args):
-    if flag_train.vendor_name == "nvidia":
-        try:
-            from transformer_engine.pytorch.router import (
-                fused_topk_with_score_function as native_reference,
-            )
-        except ImportError:
-            pass
-        else:
-            if "routing_map_format" in signature(native_reference).parameters:
-                return native_reference(*args)
-    return reference(*args)
+def _candidate(ref):
+    return select_candidate(
+        flag_train.megatron.fused_topk_with_score_function, ref, OP_NAME
+    )
 
 
 @pytest.mark.fused_topk_with_score_function
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_topk_with_score_function(case, dtype):
-    expected_fn = reference if case.correctness_only else _correctness_reference
+    ref = _torch_reference if case.correctness_only else reference
     _compare(
         _observe(
-            flag_train.megatron.fused_topk_with_score_function,
+            _candidate(ref),
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(expected_fn, make_inputs(case, dtype, flag_train.device)),
+        _observe(ref, make_inputs(case, dtype, flag_train.device)),
     )
 
 
@@ -311,10 +316,10 @@ def test_fused_topk_with_score_function(case, dtype):
 def test_fused_topk_with_score_function_review_regressions(case):
     _compare(
         _observe(
-            flag_train.megatron.fused_topk_with_score_function,
+            _candidate(_torch_reference),
             _review_inputs(case, flag_train.device),
         ),
-        _observe(reference, _review_inputs(case, flag_train.device)),
+        _observe(_torch_reference, _review_inputs(case, flag_train.device)),
     )
 
 
@@ -323,18 +328,14 @@ def test_fused_topk_with_score_function_review_regressions(case):
 def test_fused_topk_numeric_routing_format(format):
     args = _review_inputs("warp-ties-k9", flag_train.device)
     _compare(
-        _observe(
-            flag_train.megatron.fused_topk_with_score_function, (*args[:-1], format)
-        ),
-        _observe(reference, (*args[:-1], format)),
+        _observe(_candidate(_torch_reference), (*args[:-1], format)),
+        _observe(_torch_reference, (*args[:-1], format)),
     )
 
 
 @pytest.mark.fused_topk_with_score_function
 def test_fused_topk_without_group_topk_ignores_num_groups():
     args = list(_review_inputs("warp-ties-k9", flag_train.device))
-    expected = _observe(reference, args)
+    expected = _observe(_torch_reference, args)
     args[3] = 4
-    _compare(
-        _observe(flag_train.megatron.fused_topk_with_score_function, args), expected
-    )
+    _compare(_observe(_candidate(_torch_reference), args), expected)
