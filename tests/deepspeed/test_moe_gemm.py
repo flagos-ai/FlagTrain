@@ -100,6 +100,13 @@ _CASES = [
     ([0, 3, 0, 19, 1, 0, 12, 0], 129, 65),
     ([i % 5 for i in range(64)], 33, 31),
     ([7, 35, 129], 127, 129),
+    # 128 experts, mostly one or two rows each: the fine-grained-MoE regime the
+    # benchmark now includes, with the same early-exit and masking paths.
+    ([i % 3 for i in range(128)], 257, 129),
+    # The benchmark's 128-experts x 16-tokens layout at small K/N.
+    ([16] * 128, 64, 64),
+    # Asymmetric K/N, a small-cost stand-in for the benchmark's K=4096/N=7168.
+    ([0, 3, 0, 19, 1, 0, 12, 0], 512, 1024),
 ]
 
 # ---------------------------------------------------------------------------
@@ -283,7 +290,7 @@ def test_moe_gemm(counts, k, n, dtype, activation, has_bias):
     # Build the oracle first: the operator writes into ``output`` in place, so
     # any comparison computed afterwards would be against already-written data.
     expected = _reference_with_deepspeed(x, weights, biases, counts, activation)
-    result = flag_train.deepspeed.moe_gemm(output, x, weights, biases, rows, activation)
+    result = flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases, activation)
     # Identity, not value equality: the contract is that the caller's buffer is
     # filled and returned, and an internal copy would pass a value comparison.
     assert result is output
@@ -311,7 +318,7 @@ def test_moe_gemm_strides(dtype):
     )
     output = storage[::2, ::2]
     # Identity activation: this test is about addressing, not the epilogue.
-    flag_train.deepspeed.moe_gemm(output, x, weights, biases, rows)
+    flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases)
     _assert_close(output, expected)
     # The padding must be untouched: a kernel that writes a full contiguous tile
     # would fill these with values instead of leaving the NaN sentinel.
@@ -334,7 +341,7 @@ def test_moe_gemm_empty_dimensions(counts, k, n):
     # SiLU on purpose: with K == 0 the output is act(bias), so the activation
     # must still run on a matrix product that contributed nothing.
     expected = _reference_with_deepspeed(x, weights, biases, counts, 2)
-    result = flag_train.deepspeed.moe_gemm(output, x, weights, biases, rows, 2)
+    result = flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases, 2)
     assert result is output
     _assert_close(output, expected)
 
@@ -367,11 +374,11 @@ def test_moe_gemm_graph_capture():
     stream.wait_stream(torch_device_fn.current_stream())
     with torch_device_fn.stream(stream):
         for _ in range(3):
-            flag_train.deepspeed.moe_gemm(output, x, weights, biases, rows)
+            flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases)
     torch_device_fn.current_stream().wait_stream(stream)
     graph = graph_type()
     with torch_device_fn.graph(graph):
-        flag_train.deepspeed.moe_gemm(output, x, weights, biases, rows)
+        flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases)
     # New routing, same replay: the result must follow ``rows`` as it is at
     # replay time, not as it was at capture time.
     # 6 rows across 4 experts, with the first two experts empty.
@@ -396,7 +403,7 @@ def test_mixed_moe_gemm_large_k(dtype):
     counts = [128]
     output, x, weights, biases, rows = _inputs(counts, 2048, 2048, dtype)
     expected = _reference_with_deepspeed(x, weights, biases, counts, 2)
-    flag_train.deepspeed.moe_gemm(output, x, weights, biases, rows, 2)
+    flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases, 2)
     _assert_close(output, expected)
 
 
@@ -416,8 +423,8 @@ def test_moe_gemm_two_layers(dtype):
     output, _, weights2, biases2, _ = _inputs(counts, 47, 19, dtype)
     # Run the two layers back to back without an intervening host sync, which is
     # how the real model uses the operator.
-    flag_train.deepspeed.moe_gemm(hidden, x, weights, biases, rows, 2)
-    flag_train.deepspeed.moe_gemm(output, hidden, weights2, biases2, rows)
+    flag_train.deepspeed.moe_gemm(hidden, x, weights, rows, biases, 2)
+    flag_train.deepspeed.moe_gemm(output, hidden, weights2, rows, biases2)
     # The oracle is composed the same way, layer by layer, in FP64.
     hidden_ref = _reference_with_deepspeed(x, weights, biases, counts, 2)
     expected = _reference_with_deepspeed(hidden_ref, weights2, biases2, counts, 6)
@@ -429,6 +436,7 @@ def test_moe_gemm_two_layers(dtype):
     [
         "activation",
         "weight_dtype",
+        "weight_dtype_mismatch",
         "rows",
         "bias",
         "weight_shape",
@@ -452,6 +460,10 @@ def test_moe_gemm_rejects_invalid_inputs(invalid):
     elif invalid == "weight_dtype":
         # FP32 weights are unsupported; only FP16/BF16 reach the kernel.
         weights = weights.float()
+    elif invalid == "weight_dtype_mismatch":
+        # FP16 and BF16 operands cannot be mixed: DeepSpeed's C++ check
+        # requires output and weight to share the hidden dtype.
+        weights = weights.to(torch.bfloat16)
     elif invalid == "rows":
         # int32 cumulative ends cannot index a batch above 2^31 tokens.
         rows = rows.int()
@@ -468,4 +480,4 @@ def test_moe_gemm_rejects_invalid_inputs(invalid):
         # cannot see.
         weights = weights.cpu()
     with pytest.raises((ValueError, TypeError)):
-        flag_train.deepspeed.moe_gemm(output, x, weights, biases, rows, activation)
+        flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases, activation)

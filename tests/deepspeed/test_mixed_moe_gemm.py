@@ -39,15 +39,23 @@ _CASES = [
     ([0, 3, 0, 19, 1, 0, 12, 0], 129, 65),
     ([i % 5 for i in range(64)], 33, 31),
     ([7, 35, 129], 127, 129),
+    # 128 experts, mostly one or two rows each: the fine-grained-MoE regime the
+    # benchmark now includes, with the same early-exit and masking paths.
+    ([i % 3 for i in range(128)], 257, 129),
+    # The benchmark's 128-experts x 16-tokens layout at small K/N.
+    ([16] * 128, 64, 64),
+    # Asymmetric K/N, a small-cost stand-in for the benchmark's K=4096/N=7168.
+    ([0, 3, 0, 19, 1, 0, 12, 0], 512, 1024),
 ]
 
 
 def _pack_weights(signed, num_bits):
+    """Signed q -> DeepSpeed's unsigned offset-binary bytes."""
     if num_bits == 8:
-        return signed.to(torch.int8).contiguous()
+        return (signed.to(torch.int16) + 128).to(torch.uint8).contiguous()
     padded = F.pad(signed.to(torch.int16), (0, signed.shape[-1] % 2))
-    low = padded[..., 0::2] & 15
-    high = (padded[..., 1::2] & 15) << 4
+    low = (padded[..., 0::2] + 8) & 15
+    high = ((padded[..., 1::2] + 8) & 15) << 4
     return (low | high).to(torch.uint8).contiguous()
 
 
@@ -112,7 +120,14 @@ def test_mixed_moe_gemm(counts, k, n, dtype, num_bits, activation, has_bias):
         biases = None
     expected = _reference(x, signed, scales, biases, counts, activation)
     result = flag_train.deepspeed.mixed_moe_gemm(
-        output, x, weights, scales, biases, rows, num_bits, activation
+        output,
+        x,
+        weights,
+        scales,
+        rows,
+        biases,
+        num_bits=num_bits,
+        activation=activation,
     )
     assert result is output
     _assert_close(output, expected)
@@ -132,36 +147,70 @@ def test_mixed_moe_gemm_strides(dtype, num_bits):
     )
     output = storage[::2, ::2]
     flag_train.deepspeed.mixed_moe_gemm(
-        output, x, weights, scales, biases, rows, num_bits
+        output, x, weights, scales, rows, biases, num_bits=num_bits
     )
     _assert_close(output, expected)
     assert torch.isnan(storage[1::2]).all()
     assert torch.isnan(storage[::2, 1::2]).all()
 
 
-@pytest.mark.parametrize(
-    "num_bits,weight_dtype", [(4, torch.int8), (4, torch.uint8), (8, torch.int8)]
-)
-def test_mixed_moe_gemm_signed_extrema(num_bits, weight_dtype):
-    """Catch unsigned decoding and swapped low/high INT4 nibbles."""
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mixed_moe_gemm_accepts_logical_4bit_weight_view(dtype):
+    """DeepSpeed passes the logical [E, K, N] view over the packed bytes.
+
+    Its strides are ``(0, 0, 1)``: every expert shares the buffer's base address
+    and the binding computes the packed offsets itself. The port must accept the
+    same tensor, not require the physical [E, K, ceil(N / 2)] shape.
+    """
+    counts = [0, 3, 1, 0, 7]
+    output, x, weights, scales, biases, rows, signed = _inputs(counts, 71, 35, 4, dtype)
+    experts, k, _ = weights.shape
+    logical = torch.as_strided(weights, (experts, k, 35), (0, 0, 1))
+    assert not logical.is_contiguous()
+
+    expected = _reference(x, signed, scales, biases, counts, 6)
+    result = flag_train.deepspeed.mixed_moe_gemm(
+        output, x, logical, scales, rows, biases, num_bits=4
+    )
+    assert result is output
+    _assert_close(output, expected)
+
+
+@pytest.mark.parametrize("num_bits", [4, 8])
+def test_mixed_moe_gemm_offset_binary_extrema(num_bits):
+    """Catch a two's-complement decoder and swapped low/high INT4 nibbles."""
     limit = 2 ** (num_bits - 1)
     signed = torch.tensor([[[-limit, -1, 0, limit - 1]]], dtype=torch.int8)
     # The bytes are independently specified, so the test cannot hide a decoder
     # bug by sharing the same erroneous packing convention with the kernel.
-    raw = [0xF8, 0x70] if num_bits == 4 else [-128, -1, 0, 127]
-    storage_dtype = torch.uint8 if num_bits == 4 else torch.int8
-    weights = torch.tensor([[raw]], dtype=storage_dtype, device=flag_train.device).view(
-        weight_dtype
-    )
+    # 4 bit: q + 8 = [0, 7, 8, 15], low nibble first -> [0x70, 0xF8].
+    # 8 bit: q + 128 = [0, 127, 128, 255].
+    raw = [0x70, 0xF8] if num_bits == 4 else [0, 127, 128, 255]
+    weights = torch.tensor([[raw]], dtype=torch.uint8, device=flag_train.device)
     x = torch.ones((1, 1), dtype=torch.float16, device=flag_train.device)
     output = torch.empty((1, 4), dtype=x.dtype, device=x.device)
     scales = torch.tensor([[1.0, 0.5, 2.0, 0.25]], dtype=x.dtype, device=x.device)
     rows = torch.tensor([1], dtype=torch.int64, device=x.device)
     flag_train.deepspeed.mixed_moe_gemm(
-        output, x, weights, scales, None, rows, num_bits
+        output, x, weights, scales, rows, None, num_bits=num_bits
     )
     expected = signed[0].to(x.device).to(x.dtype) * scales
     utils.train_assert_equal(output, utils.to_reference(expected))
+
+
+@pytest.mark.parametrize("num_bits", [4, 8])
+def test_mixed_moe_gemm_rejects_signed_weights(num_bits):
+    """The binding's bytes are unsigned offset binary.
+
+    Signed int8 is not a substitute for (q + 128) / (q + 8).
+    """
+    output, x, weights, scales, biases, rows, _ = _inputs(
+        [1], 8, 8, num_bits, torch.float16
+    )
+    with pytest.raises(TypeError, match="uint8"):
+        flag_train.deepspeed.mixed_moe_gemm(
+            output, x, weights.view(torch.int8), scales, rows, biases, num_bits=num_bits
+        )
 
 
 @pytest.mark.parametrize("num_bits", [4, 8])
@@ -175,7 +224,7 @@ def test_mixed_moe_gemm_empty_dimensions(num_bits, counts, k, n):
     )
     expected = _reference(x, signed, scales, biases, counts, 2)
     result = flag_train.deepspeed.mixed_moe_gemm(
-        output, x, weights, scales, biases, rows, num_bits, 2
+        output, x, weights, scales, rows, biases, num_bits=num_bits, activation=2
     )
     assert result is output
     _assert_close(output, expected)
@@ -198,13 +247,13 @@ def test_mixed_moe_gemm_graph_capture(num_bits):
     with torch_device_fn.stream(stream):
         for _ in range(3):
             flag_train.deepspeed.mixed_moe_gemm(
-                output, x, weights, scales, biases, rows, num_bits
+                output, x, weights, scales, rows, biases, num_bits=num_bits
             )
     torch_device_fn.current_stream().wait_stream(stream)
     graph = graph_type()
     with torch_device_fn.graph(graph):
         flag_train.deepspeed.mixed_moe_gemm(
-            output, x, weights, scales, biases, rows, num_bits
+            output, x, weights, scales, rows, biases, num_bits=num_bits
         )
     new_counts = [0, 0, 5, 1]
     rows.copy_(torch.tensor(new_counts, dtype=torch.int64, device=x.device).cumsum(0))
@@ -223,7 +272,7 @@ def test_mixed_moe_gemm_large_k(num_bits, dtype):
     )
     expected = _reference(x, signed, scales, biases, counts, 2)
     flag_train.deepspeed.mixed_moe_gemm(
-        output, x, weights, scales, biases, rows, num_bits, 2
+        output, x, weights, scales, rows, biases, num_bits=num_bits, activation=2
     )
     _assert_close(output, expected)
 
@@ -239,10 +288,10 @@ def test_mixed_moe_gemm_two_layers(num_bits):
         counts, 47, 19, num_bits, torch.float16
     )
     flag_train.deepspeed.mixed_moe_gemm(
-        hidden, x, weights, scales, biases, rows, num_bits, 2
+        hidden, x, weights, scales, rows, biases, num_bits=num_bits, activation=2
     )
     flag_train.deepspeed.mixed_moe_gemm(
-        output, hidden, weights2, scales2, biases2, rows, num_bits
+        output, hidden, weights2, scales2, rows, biases2, num_bits=num_bits
     )
     hidden_ref = _reference(x, signed, scales, biases, counts, 2)
     expected = _reference(hidden_ref, signed2, scales2, biases2, counts, 6)
@@ -289,5 +338,12 @@ def test_mixed_moe_gemm_rejects_invalid_inputs(invalid):
         scales = scales.cpu()
     with pytest.raises((ValueError, TypeError)):
         flag_train.deepspeed.mixed_moe_gemm(
-            output, x, weights, scales, biases, rows, num_bits, activation
+            output,
+            x,
+            weights,
+            scales,
+            rows,
+            biases,
+            num_bits=num_bits,
+            activation=activation,
         )

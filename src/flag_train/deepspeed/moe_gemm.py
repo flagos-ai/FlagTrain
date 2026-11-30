@@ -31,7 +31,8 @@ THE PROBLEM IT SOLVES
 DATA LAYOUT
     ``hidden_states``  [tokens, K]                     fp16 / bf16
     ``output``         [tokens, N]                     same dtype, written in place
-    ``weights``        [experts, K, N]                 fp16 / bf16, contiguous
+    ``weights``        [experts, K, N]                 same dtype as hidden_states,
+                                                        contiguous
     ``biases``         [experts, N]                    optional
     ``total_rows_before_expert``  [experts]            int64, inclusive row ends
 
@@ -168,13 +169,14 @@ def moe_gemm_kernel(
             weight_offsets = (
                 expert_offset * K * N + ks[:, None].to(tl.int64) * N + cols[None, :]
             )
-            # Casting the weight tile to the activation dtype keeps the dot in
-            # the storage dtype (tensor cores) while the accumulator stays FP32.
+            # Weights share the activation dtype (the host rejects a mixed
+            # pair), so the dot stays in the storage dtype and the accumulator
+            # remains FP32.
             weights = tl.load(
                 weight_ptr + weight_offsets,
                 (ks[:, None] < K) & col_mask[None, :],
                 other=0,
-            ).to(inputs.dtype)
+            )
             accumulator += tl.dot(inputs, weights)
 
         if HAS_BIAS:
@@ -257,6 +259,8 @@ def _validate_inputs(
         raise TypeError("output and hidden_states must have the same dtype")
     if weights.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError("weights must have dtype float16 or bfloat16")
+    if weights.dtype != hidden_states.dtype:
+        raise TypeError("weights and hidden_states must have the same dtype")
 
     m, k = hidden_states.shape
     n = output.shape[1]
@@ -297,11 +301,16 @@ def moe_gemm(
     output,
     hidden_states,
     weights,
-    biases,
     total_rows_before_expert,
+    biases=None,
     activation=6,
 ):
     """Compute the expert-grouped MoE GEMM, writing into ``output``.
+
+    The first five parameters follow DeepSpeed's ``MoEGEMM.__call__``, which takes
+    ``total_rows_before_expert`` before the optional ``biases``. ``activation`` is
+    the class configuration upstream; it stays a trailing keyword-or-positional
+    argument here, defaulting to ``IDENTITY`` (6).
 
     The operator is the grouped matrix multiplication of a Mixture-of-Experts
     layer, after routing: ``hidden_states`` rows are already ordered by expert
@@ -324,14 +333,14 @@ def moe_gemm(
             expert.
         weights (Tensor): per-expert weight matrices, same dtype as the input,
             shape ``[experts, K, N]``, contiguous.
-        biases (Tensor or None): optional bias, shape ``[experts, N]``, same
-            dtype as ``hidden_states``.
         total_rows_before_expert (Tensor): inclusive cumulative row ends,
             shape ``[experts]``, dtype ``torch.int64``.  Values must be
             nondecreasing, in ``[0, tokens]``, with the last value equal to
             ``tokens``; repeated ends denote empty experts.  These value
             preconditions are not checked on the host, so calling the operator
             does not synchronize the device.
+        biases (Tensor or None): optional bias, shape ``[experts, N]``, same
+            dtype as ``hidden_states``.  Defaults to ``None``.
         activation (int): activation identifier, ``GELU=0`` (erf form),
             ``RELU=1``, ``SILU=2``, ``IDENTITY=6`` (default: no activation).
 

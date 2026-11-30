@@ -36,7 +36,7 @@ only when called.
 The input construction mirrors the shapes, dtypes, quantization parameters and
 weight footprint in ``FlagTrain/benchmark/deepspeed/test_mixed_gemm.py``: weights
 are a uint8 buffer of ``[K, N]`` bytes at 8 bit and the same ``[K, N]`` logical
-shape packed two nibbles per byte along N at 4 bit.
+view over ``K*N/2`` packed bytes (two nibbles per byte along N) at 4 bit.
 
 Note: the packed buffer is random rather than run through DeepSpeed's
 ``preprocess_weights_for_mixed_gemm``. That entry point is not importable from the
@@ -103,7 +103,9 @@ def _call_probe(kernel):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     m = k = n = 128
     hidden = torch.randn(m, k, dtype=DTYPES[0], device=device)
-    weight = torch.randint(0, 256, (k, n // 2), dtype=torch.uint8, device=device)
+    buffer = torch.randint(0, 256, (k, n // 2), dtype=torch.uint8, device=device)
+    # The binding's weight is the logical [k, n] view over the packed buffer.
+    weight = torch.as_strided(buffer, (k, n), (0, 1))
     scales = torch.rand(n, dtype=DTYPES[0], device=device) + 0.1
     output = torch.empty(m, n, dtype=DTYPES[0], device=device)
     try:
@@ -127,9 +129,13 @@ def build_inputs(binding, dtype, device):
     num_bits = binding["num_bits"]
     torch.manual_seed(0)
     hidden = torch.randn(m, k, dtype=dtype, device=device)
-    # 4 bit packs two weights per byte along N; 8 bit is one byte per weight.
+    # 4 bit packs two weights per byte along N; 8 bit is one byte per weight. Both
+    # widths hand the binding the logical [k, n] view over that buffer.
     packed_cols = n // 2 if num_bits == 4 else n
-    weight = torch.randint(0, 256, (k, packed_cols), dtype=torch.uint8, device=device)
+    buffer = torch.randint(0, 256, (k, packed_cols), dtype=torch.uint8, device=device)
+    weight = buffer
+    if num_bits == 4:
+        weight = torch.as_strided(buffer, (k, n), (0, 1))
     scales = (torch.rand(n, device=device) + 0.1).to(dtype)
     output = torch.empty(m, n, dtype=dtype, device=device)
     args = (output, hidden, weight, scales, None, num_bits, _ACTIVATION)
@@ -148,10 +154,9 @@ def config(binding, dtype):
         "inputs": {
             "output": {"shape": [m, n], "dtype": str(dtype)},
             "hidden_states": {"shape": [m, k], "dtype": str(dtype)},
-            "weight": {
-                "shape": [k, n // 2 if bits == 4 else n],
-                "dtype": "torch.uint8",
-            },
+            # At 4 bit the operator takes the logical [k, n] view over the k*n/2
+            # packed bytes; the footprint is half of the 8-bit case.
+            "weight": {"shape": [k, n], "dtype": "torch.uint8"},
             "scales": {"shape": [n], "dtype": str(dtype)},
             "num_bits": {"scalar": bits},
             "activation_raw": {"scalar": _ACTIVATION},

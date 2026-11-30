@@ -446,8 +446,6 @@ def cuda_wf6af16_linear(
     out_channels=None,
     tokens=None,
     in_channels=None,
-    split_k=None,
-    wide_load=None,
 ):
     """FP6-weight FP16-activation linear: ``output = hidden @ (W * scale)^T``.
 
@@ -465,12 +463,9 @@ def cuda_wf6af16_linear(
         out_channels (int, optional): inferred from ``scale`` when omitted.
         tokens (int, optional): inferred from ``hidden_states`` when omitted.
         in_channels (int, optional): inferred from ``hidden_states`` when omitted.
-        split_k (int, optional): split-K factor; the profiled heuristic is
-            used when omitted.
-        wide_load (bool, optional): force the word-wide packed-weight loads
-            on/off; the alignment-based heuristic is used when omitted.
-            Vendor backends whose Triton miscompiles the wide path pass
-            ``False`` here.
+
+    The split-K factor and the word-wide packed-weight load choice are inferred
+    internally from the shape, packed-weight alignment and token count.
 
     Returns:
         Tensor: ``output``.
@@ -498,16 +493,7 @@ def cuda_wf6af16_linear(
     for t in (output, hidden_states, weights_2bit, weights_4bit, scale):
         assert t.is_contiguous(), "cuda_wf6af16_linear requires contiguous tensors"
 
-    if split_k is None:
-        split_k = _pick_split_k(tokens, out_channels, in_channels)
-    elif in_channels % (split_k * 4) != 0:
-        # Each slice must start on a byte boundary (4 codes per byte).
-        logger.debug(
-            "cuda_wf6af16_linear: split_k=%d misaligns K=%d slices, using split_k=1",
-            split_k,
-            in_channels,
-        )
-        split_k = 1
+    split_k = _pick_split_k(tokens, out_channels, in_channels)
 
     # The word-wide weight loads need every row and every split-K slice to
     # start on a 4-byte boundary of both packed slices: K % 16 == 0 keeps the
@@ -516,14 +502,13 @@ def cuda_wf6af16_linear(
     # they measure neutral to clearly worse, so the gate also requires the
     # decode token range.
     k_per_split = in_channels // split_k
-    if wide_load is None:
-        wide_load = (
-            tokens <= 64
-            and in_channels % 16 == 0
-            and k_per_split % 16 == 0
-            and weights_2bit.data_ptr() % 4 == 0
-            and weights_4bit.data_ptr() % 4 == 0
-        )
+    wide_load = (
+        tokens <= 64
+        and in_channels % 16 == 0
+        and k_per_split % 16 == 0
+        and weights_2bit.data_ptr() % 4 == 0
+        and weights_4bit.data_ptr() % 4 == 0
+    )
 
     def grid(meta):
         return (

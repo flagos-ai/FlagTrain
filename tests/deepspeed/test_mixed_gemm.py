@@ -516,9 +516,11 @@ def _load_deepspeed_mixed_gemm():
     m = k = n = 128
     try:
         hidden = torch.randn(m, k, dtype=torch.float16, device=runtime_device.name)
-        weight = torch.randint(
+        buffer = torch.randint(
             0, 256, (k, n // 2), dtype=torch.uint8, device=runtime_device.name
         )
+        # The binding's weight is the logical [k, n] view over the packed buffer.
+        weight = torch.as_strided(buffer, (k, n), (0, 1))
         scales = torch.rand(n, dtype=torch.float16, device=runtime_device.name) + 0.1
         out = torch.empty(m, n, dtype=torch.float16, device=runtime_device.name)
         op(out, hidden, weight, scales, None, 4, 6)  # IDENTITY
@@ -570,8 +572,6 @@ def _build(m, k, n, num_bits, dtype, seed):
     hidden = torch.randn(m, k, dtype=dtype, device=device)
     w = torch.randn(k, n, dtype=dtype, device=device)
     q, scales = quantize(w.cpu(), num_bits)
-    # Keep the 2-D shape: the operator checks ``size(0)`` against ``k`` and takes ``n``
-    # from ``size(1)``.
     packed = (
         preprocess_weights_for_mixed_gemm(
             pack_signed(q, num_bits, k, n), k, n, num_bits
@@ -579,6 +579,11 @@ def _build(m, k, n, num_bits, dtype, seed):
         .reshape(k, -1)
         .to(device)
     )
+    if num_bits == 4:
+        # DeepSpeed's binding takes the logical ``[k, n]`` shape and addresses the
+        # packed bytes by pointer: ``k * n / 2`` bytes behind a non-contiguous view.
+        # Handing it ``[k, n / 2]`` instead makes the binding compute half the width.
+        packed = torch.as_strided(packed, (k, n), (0, 1))
     scales = scales.to(device).to(dtype)
     # ``q`` goes to the device too -- the reference multiplies it against ``hidden``, and
     # mixing device and host operands is an error rather than a slow path.
@@ -627,7 +632,15 @@ def test_mixed_gemm(shape, activation_raw, num_bits, dtype):
     m, k, n = shape
     output, hidden, packed, q, scales, bias = _build(m, k, n, num_bits, dtype, seed=0)
 
-    mixed_gemm(output, hidden, packed, scales, None, num_bits, activation_raw)
+    mixed_gemm(
+        output,
+        hidden,
+        packed,
+        scales,
+        None,
+        num_bits=num_bits,
+        activation_raw=activation_raw,
+    )
 
     ref_out = torch.empty_like(output)
     # ``ref_out`` must NOT go through ``_reference_copy``: that clones, and the reference
@@ -656,20 +669,31 @@ def test_mixed_gemm(shape, activation_raw, num_bits, dtype):
 
 
 @pytest.mark.mixed_gemm
+@pytest.mark.parametrize("activation_raw", _ACTS, ids=_ACT_IDS)
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @pytest.mark.parametrize("num_bits", _BITS, ids=[f"int{b}" for b in _BITS])
 @pytest.mark.parametrize("shape", [(128, 128, 128), (65, 128, 64)])
-def test_mixed_gemm_with_bias(shape, num_bits, dtype):
-    """The bias must be added before the activation, not after.
+def test_mixed_gemm_with_bias(shape, num_bits, dtype, activation_raw):
+    """Bias and activation compose in the right order for every epilogue.
 
-    RELU is the discriminating activation: with ``z`` the pre-activation, the correct
-    order gives ``relu(z + bias)`` and the wrong one ``relu(z) + bias``, which at ``z``
-    far below ``-|bias|`` returns the bias itself. IDENTITY cannot tell them apart.
+    RELU is the discriminating case: with ``z`` the pre-activation, the correct
+    order gives ``relu(z + bias)`` and the wrong one ``relu(z) + bias``, which at
+    ``z`` far below ``-|bias|`` returns the bias itself. The other epilogues are
+    checked against the same reference so the bias cannot be dropped or applied
+    after the activation.
     """
     m, k, n = shape
     output, hidden, packed, q, scales, bias = _build(m, k, n, num_bits, dtype, seed=1)
 
-    mixed_gemm(output, hidden, packed, scales, bias, num_bits, 1)
+    mixed_gemm(
+        output,
+        hidden,
+        packed,
+        scales,
+        bias,
+        num_bits=num_bits,
+        activation_raw=activation_raw,
+    )
 
     ref_out = torch.empty_like(output)
     mixed_gemm_ref(
@@ -679,7 +703,7 @@ def test_mixed_gemm_with_bias(shape, num_bits, dtype):
         _reference_copy(scales),
         _reference_copy(bias),
         num_bits,
-        1,
+        activation_raw,
     )
     utils.train_assert_close(
         utils.to_reference(ref_out),
@@ -689,7 +713,9 @@ def test_mixed_gemm_with_bias(shape, num_bits, dtype):
         atol=1e-3,
     )
 
-    # The case above only discriminates if some element actually lands below
+    if activation_raw != 1:
+        return
+    # The RELU case only discriminates if some element actually lands below
     # -|bias|; otherwise both orderings agree and the test proves nothing.
     pre = _ref64(hidden) @ (_ref64(q) * _ref64(scales)[None, :])
     assert bool((pre < -_ref64(bias).abs()[None, :]).any()), (
@@ -716,7 +742,9 @@ def test_mixed_gemm_matches_theoretical_bound(num_bits, dtype):
     m, k, n = 128, 128, 128
     output, hidden, packed, q, scales, bias = _build(m, k, n, num_bits, dtype, seed=2)
 
-    mixed_gemm(output, hidden, packed, scales, None, num_bits, 6)  # IDENTITY
+    mixed_gemm(
+        output, hidden, packed, scales, None, num_bits=num_bits, activation_raw=6
+    )  # IDENTITY
 
     exact = _ref64(hidden) @ (_ref64(q) * _ref64(scales)[None, :])
 
@@ -730,28 +758,124 @@ def test_mixed_gemm_matches_theoretical_bound(num_bits, dtype):
 
 
 @pytest.mark.mixed_gemm
-def test_mixed_gemm_int4_n_is_twice_the_packed_width():
-    """For int4 the operator takes ``n`` from the weight's width, and that is exact.
+@pytest.mark.parametrize("num_bits", _BITS, ids=[f"int{b}" for b in _BITS])
+def test_mixed_gemm_moderately_large_shape(num_bits):
+    """Cover the benchmark's larger m/N regime without a giant fp64 oracle.
 
-    ``n = weight.size(1) * 2``, and there is no argument through which a caller could
-    ask for an odd ``n``: a packed frame cannot represent one unambiguously.
+    The benchmark reaches ``m=8192`` and ``n=16384``; this shape crosses the
+    256-row and 512-column tiles at a fraction of the weight, so the CPU
+    reference stays affordable. GELU plus bias exercises the fused epilogue at
+    that size.
+    """
+    m, k, n = 257, 512, 1024
+    dtype = torch.float16
+    output, hidden, packed, q, scales, bias = _build(m, k, n, num_bits, dtype, seed=15)
+
+    mixed_gemm(
+        output,
+        hidden,
+        packed,
+        scales,
+        bias,
+        num_bits=num_bits,
+        activation_raw=0,
+    )
+
+    ref_out = torch.empty_like(output)
+    mixed_gemm_ref(
+        ref_out,
+        _reference_copy(hidden),
+        _reference_copy(q),
+        _reference_copy(scales),
+        _reference_copy(bias),
+        num_bits,
+        0,
+    )
+    utils.train_assert_close(
+        utils.to_reference(ref_out),
+        utils.to_reference(output),
+        dtype,
+        reduce_dim=k,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.mixed_gemm
+@pytest.mark.parametrize("num_bits", _BITS, ids=[f"int{b}" for b in _BITS])
+def test_mixed_gemm_many_rows(num_bits):
+    """Cover a row grid taller than the benchmark's mid-size m at low K/N cost.
+
+    ``m=2050`` crosses the 2048-row index the benchmark's ``m=8192`` shape also
+    uses, without paying for a large reduction in the CPU reference.
+    """
+    m, k, n = 2050, 64, 64
+    dtype = torch.float16
+    output, hidden, packed, q, scales, _ = _build(m, k, n, num_bits, dtype, seed=16)
+
+    mixed_gemm(
+        output, hidden, packed, scales, None, num_bits=num_bits, activation_raw=6
+    )
+
+    ref_out = torch.empty_like(output)
+    mixed_gemm_ref(
+        ref_out,
+        _reference_copy(hidden),
+        _reference_copy(q),
+        _reference_copy(scales),
+        None,
+        num_bits,
+        6,
+    )
+    utils.train_assert_close(
+        utils.to_reference(ref_out),
+        utils.to_reference(output),
+        dtype,
+        reduce_dim=k,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.mixed_gemm
+def test_mixed_gemm_int4_weight_is_a_logical_view():
+    """At int4 the weight is the non-contiguous ``[k, n]`` view DeepSpeed takes.
+
+    The packed storage is ``k * n / 2`` bytes, so the view's strides are not those of a
+    dense tensor. The binding reads ``n`` from ``size(1)`` and addresses the bytes by
+    pointer; deriving ``n`` by doubling the width, or requiring contiguity, would
+    reject exactly the tensor DeepSpeed accepts.
     """
     m, k, n = 32, 64, 128
     dtype = torch.float16
-    output, hidden, packed, q, scales, bias = _build(m, k, n, 4, dtype, seed=3)
-    packed_bytes = n // 2
-    assert packed.shape == (k, packed_bytes)
+    output, hidden, packed, q, scales, _ = _build(m, k, n, 4, dtype, seed=3)
+    assert packed.shape == (k, n)
+    assert packed.untyped_storage().nbytes() == k * n // 2
+    assert not packed.is_contiguous()
 
-    mixed_gemm(output, hidden, packed, scales, None, 4, 6)
-    assert output.shape == (m, n)
+    mixed_gemm(output, hidden, packed, scales, None, num_bits=4, activation_raw=6)
+    ref_out = torch.empty_like(output)
+    mixed_gemm_ref(
+        ref_out,
+        _reference_copy(hidden),
+        _reference_copy(q),
+        _reference_copy(scales),
+        None,
+        4,
+        6,
+    )
+    utils.train_assert_close(
+        utils.to_reference(ref_out),
+        utils.to_reference(output),
+        dtype,
+        reduce_dim=k,
+        atol=1e-3,
+    )
 
-    # Halving the weight width halves the output width, which is the property that
-    # makes ``n`` recoverable from the weight alone.
-    half = n // 4
-    narrow = packed[:, :half].contiguous()
-    narrow_out = torch.empty(m, half * 2, dtype=dtype, device=output.device)
-    narrow_scales = scales[: half * 2].contiguous()
-    mixed_gemm(narrow_out, hidden, narrow, narrow_scales, None, 4, 6)
+    # ``n`` is ``size(1)`` itself, not twice it: a half-width view is half the output,
+    # and a weight that disagrees with ``output`` is rejected rather than writing
+    # only part of it.
+    narrow = torch.as_strided(packed, (k, n // 2), (0, 1))
+    with pytest.raises(ValueError, match="Output width"):
+        mixed_gemm(output, hidden, narrow, scales, None, num_bits=4, activation_raw=6)
 
 
 @pytest.mark.mixed_gemm
@@ -804,7 +928,7 @@ def test_mixed_gemm_accepts_missing_bias():
     dtype = torch.float16
     output, hidden, packed, q, scales, _ = _build(m, k, n, 4, dtype, seed=4)
 
-    mixed_gemm(output, hidden, packed, scales, None, 4, 6)
+    mixed_gemm(output, hidden, packed, scales, None, num_bits=4, activation_raw=6)
 
     ref_out = torch.empty_like(output)
     mixed_gemm_ref(
@@ -841,7 +965,15 @@ def test_mixed_gemm_rejects_gated_activations(num_bits, activation_raw):
         64, 64, 64, num_bits, torch.float16, 5
     )
     with pytest.raises(ValueError, match="gated"):
-        mixed_gemm(output, hidden, packed, scales, None, num_bits, activation_raw)
+        mixed_gemm(
+            output,
+            hidden,
+            packed,
+            scales,
+            None,
+            num_bits=num_bits,
+            activation_raw=activation_raw,
+        )
 
 
 @pytest.mark.mixed_gemm
@@ -851,7 +983,9 @@ def test_mixed_gemm_rejects_bad_bit_width(num_bits):
     # The build needs a legal width; only the call should get the bad one.
     output, hidden, packed, q, scales, bias = _build(64, 64, 64, 4, torch.float16, 6)
     with pytest.raises(ValueError, match="4 or 8"):
-        mixed_gemm(output, hidden, packed, scales, None, num_bits, 6)
+        mixed_gemm(
+            output, hidden, packed, scales, None, num_bits=num_bits, activation_raw=6
+        )
 
 
 @pytest.mark.mixed_gemm
@@ -859,20 +993,20 @@ def test_mixed_gemm_rejects_invalid_activation():
     """Anything outside the four supported values is rejected."""
     output, hidden, packed, q, scales, bias = _build(64, 64, 64, 4, torch.float16, 7)
     with pytest.raises(ValueError, match="Invalid activation type"):
-        mixed_gemm(output, hidden, packed, scales, None, 4, 99)
+        mixed_gemm(output, hidden, packed, scales, None, num_bits=4, activation_raw=99)
 
 
 @pytest.mark.mixed_gemm
 def test_mixed_gemm_rejects_weight_k_mismatch():
     """``TORCH_CHECK(weight.size(0) == k)``.
 
-    The rows disagree with ``k`` while the packed width stays plausible, so the check
-    under test is the one this case names.
+    The rows disagree with ``k`` while the width stays plausible, so the check under
+    test is the one this case names.
     """
     output, hidden, packed, q, scales, bias = _build(64, 64, 64, 4, torch.float16, 8)
     bad = torch.zeros(63, packed.size(1), dtype=torch.uint8, device=runtime_device.name)
     with pytest.raises(ValueError, match="Weight dimension mismatch"):
-        mixed_gemm(output, hidden, bad, scales, None, 4, 6)
+        mixed_gemm(output, hidden, bad, scales, None, num_bits=4, activation_raw=6)
 
 
 @pytest.mark.mixed_gemm
@@ -881,7 +1015,122 @@ def test_mixed_gemm_rejects_dtype_mismatch():
     output, hidden, packed, q, scales, bias = _build(64, 64, 64, 4, torch.float16, 9)
     bad_output = torch.empty_like(output, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="same dtype"):
-        mixed_gemm(bad_output, hidden, packed, scales, None, 4, 6)
+        mixed_gemm(
+            bad_output, hidden, packed, scales, None, num_bits=4, activation_raw=6
+        )
+
+
+@pytest.mark.mixed_gemm
+def test_mixed_gemm_rejects_fp32_activations():
+    """``ACT_DTYPE_SWITCH`` instantiates fp16 and bf16 only.
+
+    The binding checks ``dtype == float16`` and reinterprets everything else as bf16,
+    so an fp32 tensor would be read as garbage; the class-level contract is the two
+    dtypes tested here.
+    """
+    output, hidden, packed, q, scales, _ = _build(64, 64, 64, 4, torch.float16, seed=10)
+    with pytest.raises(ValueError, match="fp16 and bf16"):
+        mixed_gemm(
+            output.float(),
+            hidden.float(),
+            packed,
+            scales,
+            None,
+            num_bits=4,
+            activation_raw=6,
+        )
+
+
+@pytest.mark.mixed_gemm
+def test_mixed_gemm_rejects_signed_weights():
+    """The binding reads unsigned offset-binary bytes, so int8 cannot work.
+
+    ``int8`` has the same width as ``uint8`` and would otherwise pass the shape
+    checks, but the kernel's ``q - 128`` offset assumes the unsigned encoding.
+    """
+    output, hidden, packed, q, scales, _ = _build(64, 64, 64, 4, torch.float16, seed=11)
+    with pytest.raises(ValueError, match="uint8"):
+        mixed_gemm(
+            output,
+            hidden,
+            packed.to(torch.int8),
+            scales,
+            None,
+            num_bits=4,
+            activation_raw=6,
+        )
+
+
+@pytest.mark.mixed_gemm
+def test_mixed_gemm_rejects_scale_dtype():
+    """Scales are reinterpreted as the activation dtype, not converted."""
+    output, hidden, packed, q, scales, _ = _build(64, 64, 64, 4, torch.float16, seed=12)
+    with pytest.raises(ValueError, match="activation dtype"):
+        mixed_gemm(
+            output,
+            hidden,
+            packed,
+            scales.float(),
+            None,
+            num_bits=4,
+            activation_raw=6,
+        )
+
+
+@pytest.mark.mixed_gemm
+def test_mixed_gemm_rejects_bias_dtype():
+    """The binding reads the bias as the activation dtype, not as fp32."""
+    output, hidden, packed, q, scales, bias = _build(
+        64, 64, 64, 4, torch.float16, seed=13
+    )
+    with pytest.raises(ValueError, match="activation dtype"):
+        mixed_gemm(
+            output,
+            hidden,
+            packed,
+            scales,
+            bias.float(),
+            num_bits=4,
+            activation_raw=6,
+        )
+
+
+@pytest.mark.mixed_gemm
+def test_mixed_gemm_rejects_noncontiguous_scales():
+    """Scales are read through a flat pointer, so their stride must be 1."""
+    output, hidden, packed, q, scales, _ = _build(64, 64, 64, 4, torch.float16, seed=14)
+    strided = scales.repeat_interleave(2)[::2]
+    assert not strided.is_contiguous()
+    with pytest.raises(ValueError, match="scales must be contiguous"):
+        mixed_gemm(
+            output,
+            hidden,
+            packed,
+            strided,
+            None,
+            num_bits=4,
+            activation_raw=6,
+        )
+
+
+@pytest.mark.mixed_gemm
+def test_mixed_gemm_rejects_noncontiguous_bias():
+    """The bias is also addressed by a flat pointer."""
+    output, hidden, packed, q, scales, bias = _build(
+        64, 64, 64, 4, torch.float16, seed=15
+    )
+    strided = bias.repeat_interleave(2)[::2]
+    assert not strided.is_contiguous()
+    with pytest.raises(ValueError, match="bias must be contiguous"):
+        mixed_gemm(
+            output,
+            hidden,
+            packed,
+            scales,
+            strided,
+            num_bits=4,
+            activation_raw=6,
+        )
 
 
 @pytest.mark.mixed_gemm
@@ -905,7 +1154,9 @@ def test_matches_deepspeed(shape, num_bits):
     # this case is the no-bias path; passing it to only one side would make DeepSpeed
     # add a random vector the port never sees, and the comparison would fail for a
     # reason that has nothing to do with the kernel.
-    mixed_gemm(output, hidden, packed, scales, None, num_bits, 6)
+    mixed_gemm(
+        output, hidden, packed, scales, None, num_bits=num_bits, activation_raw=6
+    )
 
     ref_out = torch.empty_like(output)
     _DEEPSPEED_ORACLE(ref_out, hidden, packed, scales, None, num_bits, 6)

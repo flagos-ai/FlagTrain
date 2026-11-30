@@ -166,7 +166,7 @@ def config(binding, dtype):
             # benchmark builds.
             "weights": {
                 "shape": [experts, k, n if bits == 8 else (n + 1) // 2],
-                "dtype": "torch.uint8" if bits == 4 else "torch.int8",
+                "dtype": "torch.uint8",
             },
             "scales": {"shape": [experts, n], "dtype": str(dtype)},
             "biases": {"shape": [experts, n], "dtype": str(dtype)},

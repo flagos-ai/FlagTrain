@@ -31,12 +31,11 @@ boundary in the stacked ``[experts * tokens, K]`` input.
 When DeepSpeed is unavailable, ``native()`` raises; the collector does not
 collect this operator's baseline and does not fall back to a torch composition.
 
-FlagTrain does not benchmark the 16-bit ``moe_gemm`` yet, only
-``mixed_moe_gemm``. The shapes, the expert row layout and the activation
-variants mirror ``FlagTrain/benchmark/deepspeed/test_mixed_moe_gemm.py`` so the
-two baselines stay comparable; the weights and biases are 16-bit here instead of
-quantized. The shape key carries the activation so variants of one deployment
-do not overwrite each other.
+FlagTrain benchmarks the same shapes in
+``FlagTrain/benchmark/deepspeed/test_moe_gemm.py``. The shapes, the expert row
+layout and the activation variants stay aligned; the weights and biases are
+16-bit here instead of quantized. The shape key carries the activation so
+variants of one deployment do not overwrite each other.
 """
 
 import torch

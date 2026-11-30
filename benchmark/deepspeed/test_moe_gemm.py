@@ -23,11 +23,12 @@ WHAT IS MEASURED
     the shape -- experts, tokens per expert, K, N -- because that is what
     decides the launch geometry (one program per tile per expert) and how much
     work each program has.  For each shape the harness reports kernel time and
-    the speedup over the baseline, for FP16 and BF16, on the identity (code 6)
-    and SiLU (code 2) epilogues.
+    the speedup over the baseline, for FP16 and BF16, on all four epilogues
+    (GELU/RELU/SiLU/IDENTITY) and with and without bias.
 
 THE BASELINE IS NOT A COMPETITOR
-    The baseline is ``torch_op``, a plain-torch loop over experts evaluated in
+    When DeepSpeed's native ``moe_gemm`` runs here it is preferred; otherwise
+    the baseline is ``torch_op``, a plain-torch loop over experts evaluated in
     FP32. It is not a competitor and is not meant to be: the reported speedup
     says how far the fused kernel is from *a* correct reference rather than from
     the best implementation. The upcasting to FP32 in the baseline is
@@ -79,7 +80,15 @@ _SHAPES = [
     (8, 16, 1024, 2048),
     (64, 1, 1024, 1024),
     (8, 128, 1024, 2048),
+    # Fine-grained MoE: 128 experts, few tokens per expert.
+    (128, 16, 1024, 1024),
+    # Wide output with an asymmetric K/N.
+    (8, 16, 4096, 7168),
 ]
+
+# All four epilogues the runner instantiates.
+_ACTIVATIONS = [0, 1, 2, 6]
+_ACT_IDS = ["gelu", "relu", "silu", "identity"]
 
 # ---------------------------------------------------------------------------
 # Benchmark plumbing
@@ -203,7 +212,12 @@ def baseline_op(output, x, weights, biases, rows, activation):
     )
 
 
-def input_fn(shape, dtype, device, activation):
+def _train_op(output, x, weights, biases, rows, activation):
+    """FlagTrain's order; the benchmark args stay in DeepSpeed's binding order."""
+    return flag_train.deepspeed.moe_gemm(output, x, weights, rows, biases, activation)
+
+
+def input_fn(shape, dtype, device, activation, has_bias=True):
     """Build one benchmark case and check it against the baseline first.
 
     The check runs here rather than in a separate correctness test so the timing
@@ -231,10 +245,14 @@ def input_fn(shape, dtype, device, activation):
         dtype=dtype,
         device=device,
     )
-    biases = torch.randn(
-        (experts, n),
-        dtype=dtype,
-        device=device,
+    biases = (
+        torch.randn(
+            (experts, n),
+            dtype=dtype,
+            device=device,
+        )
+        if has_bias
+        else None
     )
     # Equal split: expert e owns rows [e*tokens, (e+1)*tokens), which is what
     # the arange-based cumulative ends encode.
@@ -248,7 +266,7 @@ def input_fn(shape, dtype, device, activation):
     # The baseline writes ``output`` in place; clone so the operator's call
     # below cannot overwrite the values being compared against.
     expected = baseline_op(*args).clone()
-    flag_train.deepspeed.moe_gemm(*args)
+    _train_op(*args)
     # BF16 has fewer mantissa bits than FP16, so its tolerance is one order of
     # magnitude looser; both are chosen to admit the kernel's tiled FP32
     # reduction and fused activation without admitting a wrong result.
@@ -278,12 +296,14 @@ def input_fn(shape, dtype, device, activation):
     not in ("nvidia", "hygon", "metax", "thead", "iluvatar", "ascend"),
     reason="Unsupported accelerator",
 )
-@pytest.mark.parametrize("activation", [6, 2], ids=["identity", "silu"])
-def test_moe_gemm_perf(activation):
-    """Catch a kernel that is fast on the identity path but not on SiLU.
+@pytest.mark.parametrize("has_bias", [False, True], ids=["no_bias", "bias"])
+@pytest.mark.parametrize("activation", _ACTIVATIONS, ids=_ACT_IDS)
+def test_moe_gemm_perf(activation, has_bias):
+    """Catch a kernel that is fast on one epilogue but not another.
 
-    Identity (code 6) and SiLU (code 2) exercise different epilogues; timing
-    only the identity would leave a slow fused activation unmeasured. Each case
+    All four epilogues and both bias paths are timed: GELU/SiLU add
+    transcendental work, and the bias path adds a load and an add to the
+    epilogue, so timing only identity/no-bias would hide both costs. Each case
     is validated by ``input_fn`` before it is timed.
     """
 
@@ -291,7 +311,7 @@ def test_moe_gemm_perf(activation):
     # factory with only (shape, dtype, device); binding it here instead of
     # threading it through the harness keeps the closure flat.
     def make_inputs(shape, dtype, device):
-        yield from input_fn(shape, dtype, device, activation)
+        yield from input_fn(shape, dtype, device, activation, has_bias)
 
     # The harness owns warm-up, iteration counting and timing; it needs only the
     # input factory, the two callables to compare, and the dtypes to run.
@@ -303,6 +323,6 @@ def test_moe_gemm_perf(activation):
     )
     # ``set_train`` registers the implementation under test; the same callable
     # was already exercised by ``input_fn``'s validation call.
-    bench.set_train(flag_train.deepspeed.moe_gemm)
+    bench.set_train(_train_op)
     # Runs shapes x dtypes x activations and reports the timing table.
     bench.run()
