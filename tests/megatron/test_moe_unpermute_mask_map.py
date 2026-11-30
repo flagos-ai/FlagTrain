@@ -16,8 +16,6 @@
 """Test moe_unpermute_mask_map against the available TE or Torch reference."""
 
 from dataclasses import dataclass
-from functools import cache
-from inspect import signature
 
 import pytest
 import torch
@@ -26,42 +24,30 @@ import flag_train
 from flag_train.testing import assert_close, assert_equal
 
 
-@cache
-def _load_te_unpermute():
-    try:
-        from transformer_engine.pytorch.permutation import moe_unpermute
-    except (ImportError, OSError):
-        return None
-    # Older TE versions cannot unpermute the padded cases.
-    if "pad_offsets" not in signature(moe_unpermute).parameters:
-        return None
-    return moe_unpermute
-
-
 def reference(
     inp, row_id_map, merging_probs, num_tokens, num_experts, hidden_size, pad_offsets
 ):
-    # Some TE versions return the original tensor when the input is empty.
-    if flag_train.vendor_name == "nvidia" and inp.is_cuda and inp.numel():
-        te_unpermute = _load_te_unpermute()
-        if te_unpermute is not None:
-            return te_unpermute(
-                inp,
-                row_id_map,
-                merging_probs=merging_probs,
-                restore_shape=torch.Size((num_tokens, hidden_size)),
-                map_type="mask",
-                pad_offsets=pad_offsets,
-            )
-    return _torch_reference(
-        inp,
-        row_id_map,
-        merging_probs,
-        num_tokens,
-        num_experts,
-        hidden_size,
-        pad_offsets,
-    )
+    try:
+        from transformer_engine.pytorch.permutation import moe_unpermute
+
+        return moe_unpermute(
+            inp,
+            row_id_map,
+            merging_probs=merging_probs,
+            restore_shape=torch.Size((num_tokens, hidden_size)),
+            map_type="mask",
+            pad_offsets=pad_offsets,
+        )
+    except Exception:
+        return _torch_reference(
+            inp,
+            row_id_map,
+            merging_probs,
+            num_tokens,
+            num_experts,
+            hidden_size,
+            pad_offsets,
+        )
 
 
 def _torch_reference(
@@ -267,7 +253,7 @@ def test_moe_unpermute_mask_map(case, dtype):
             flag_train.megatron.moe_unpermute_mask_map,
             make_inputs(case, dtype, flag_train.device),
         ),
-        _observe(reference, make_inputs(case, dtype, flag_train.device)),
+        _tensor_outputs(reference(*make_inputs(case, dtype, flag_train.device))),
     )
 
 
@@ -279,7 +265,7 @@ def test_moe_unpermute_mask_map_review_regressions(case):
             flag_train.megatron.moe_unpermute_mask_map,
             _review_inputs(case, flag_train.device),
         ),
-        _observe(reference, _review_inputs(case, flag_train.device)),
+        _tensor_outputs(reference(*_review_inputs(case, flag_train.device))),
     )
 
 
@@ -308,5 +294,5 @@ def test_moe_unpermute_no_routed_input():
     )
     _compare(
         _observe(flag_train.megatron.moe_unpermute_mask_map, args),
-        _observe(reference, args),
+        _tensor_outputs(reference(*args)),
     )
