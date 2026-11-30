@@ -190,7 +190,7 @@ def _compare(actual, expected):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_moe_chunk_sort(case, dtype):
     ref = reference
-    if flag_train.vendor_name == "nvidia" and not case.correctness_only:
+    if not case.correctness_only:
         try:
             from transformer_engine.pytorch.permutation import (
                 moe_chunk_sort_forward as ref,
