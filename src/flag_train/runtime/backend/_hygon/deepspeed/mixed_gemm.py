@@ -65,8 +65,8 @@ explanation, not an established one.
 Dequantization tile
 -------------------
 
-``BLOCK_K``/``BLOCK_N``/``num_warps`` select the *dequantization* kernel's tile,
-with the meaning they have in the generic operator. Measured at 4096 cubed:
+``BLOCK_K``/``BLOCK_N``/``num_warps`` are the *dequantization* kernel's tile,
+fixed per bit width (``_DEQUANT_TILE``). Measured at 4096 cubed:
 
     (BLOCK_K, BLOCK_N, num_warps)   int4     int8
     8, 256, 4                       0.0848   0.0867
@@ -270,17 +270,12 @@ def mixed_gemm_epilogue_kernel(
 def mixed_gemm(
     output,
     hidden_states,
-    weight,
+    weights,
     scales,
-    bias,
+    biases=None,
+    *,
     num_bits,
     activation_raw,
-    *,
-    BLOCK_M=None,
-    BLOCK_N=None,
-    BLOCK_K=None,
-    num_warps=None,
-    num_stages=None,
 ):
     """Mixed-precision GEMM with weight-only integer quantization.
 
@@ -291,36 +286,37 @@ def mixed_gemm(
         output (Tensor): ``[m, n]``, same dtype as ``hidden_states``; written in
             place.
         hidden_states (Tensor): activations ``[m, k]`` (fp16 or bf16).
-        weight (Tensor): packed quantized weight ``[k, ceil(n/2)]`` uint8 for
-            int4 or ``[k, n]`` uint8 for int8. Already quantized and packed.
+        weights (Tensor): packed quantized weight, exposed as DeepSpeed's logical
+            ``[k, n]`` uint8 view at both widths. At int4 the buffer behind it holds
+            ``k * n / 2`` bytes, so the view is not contiguous; its strides are
+            ignored, as the binding ignores them. Already quantized and packed.
         scales (Tensor): ``[n]`` per-output-channel scales, in the activation
             dtype.
-        bias (Tensor or None): ``[n]`` bias, in the activation dtype. May be
+        biases (Tensor or None): ``[n]`` bias, in the activation dtype. May be
             ``None``.
         num_bits (int): 4 or 8.
         activation_raw (int): an ``ActivationType`` value. See the module
             constants.
 
-    Keyword Args:
-        BLOCK_K, BLOCK_N, num_warps: the dequantization kernel's tile, defaulted to
-            the measured value for ``num_bits``.
-        BLOCK_M, num_stages: ignored. There is no output-row tile here and nothing
-            is pipelined; they are accepted so that a caller can pass one set of
-            overrides to any backend.
+    The dequantization kernel's tile is fixed per bit width (``_DEQUANT_TILE``).
 
     Returns:
         Tensor: ``output``, updated in place.
     """
     logger.debug("TRAIN_HYGON MIXED_GEMM")
 
+    # DeepSpeed-aligned public names; the helpers below keep the original ones.
+    weight = weights
+    bias = biases
+
     m, n, k = _check_launch_arguments(
         output, hidden_states, weight, scales, bias, num_bits, activation_raw
     )
 
     tile = _DEQUANT_TILE[num_bits]
-    BLOCK_K = tile["BLOCK_K"] if BLOCK_K is None else BLOCK_K
-    BLOCK_N = tile["BLOCK_N"] if BLOCK_N is None else BLOCK_N
-    num_warps = tile["num_warps"] if num_warps is None else num_warps
+    BLOCK_K = tile["BLOCK_K"]
+    BLOCK_N = tile["BLOCK_N"]
+    num_warps = tile["num_warps"]
 
     # The staging buffer is what this route trades for the fused fetch. It is the
     # size of the *logical* weight in the activation dtype -- one rank of the
