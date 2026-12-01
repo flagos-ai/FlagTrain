@@ -48,10 +48,10 @@ not a numerical oracle; numerical correctness is covered by the torch
 composition in the FlagTrain benchmark. The baseline is still DeepSpeed's real
 kernel with real FLOPs and real weight bandwidth.
 
-The benchmark parameterizes ``num_bits`` (4/8) and ``activation`` (6=identity,
-2=silu); both go into the binding, and the shape key uses a semantic string so
-different quantization/activation configurations of the same (experts, tokens,
-K, N) do not overwrite each other.
+The benchmark parameterizes ``num_bits`` (4/8), all four epilogues
+(GELU/RELU/SiLU/IDENTITY), and bias presence; all go into the binding, and the
+shape key uses a semantic string so different configurations of the same
+(experts, tokens, K, N) do not overwrite each other.
 """
 
 import math
@@ -68,9 +68,12 @@ _SHAPES = [
     (8, 16, 1024, 2048),
     (64, 1, 1024, 1024),
     (8, 128, 1024, 2048),
+    (128, 16, 1024, 1024),
+    (8, 16, 4096, 7168),
 ]
 _NUM_BITS = (4, 8)
-_ACTIVATIONS = (6, 2)  # ids: identity, silu
+_ACTIVATIONS = (0, 1, 2, 6)  # GELU, RELU, SILU, IDENTITY
+_BIAS = (False, True)
 
 
 def native():
@@ -90,10 +93,16 @@ def native():
 
 def grid():
     return [
-        {"shape": shape, "num_bits": bits, "activation": activation}
+        {
+            "shape": shape,
+            "num_bits": bits,
+            "activation": activation,
+            "has_bias": has_bias,
+        }
         for shape in _SHAPES
         for bits in _NUM_BITS
         for activation in _ACTIVATIONS
+        for has_bias in _BIAS
     ]
 
 
@@ -138,7 +147,11 @@ def build_inputs(binding, dtype, device):
     scales = (torch.rand((experts, n), device=device) / (limit * math.sqrt(k))).to(
         dtype
     )
-    biases = torch.randn((experts, n), dtype=dtype, device=device)
+    biases = (
+        torch.randn((experts, n), dtype=dtype, device=device)
+        if binding["has_bias"]
+        else None
+    )
     rows = torch.arange(1, experts + 1, dtype=torch.int64, device=device) * tokens
     x = torch.randn((experts * tokens, k), dtype=dtype, device=device)
     output = torch.empty((experts * tokens, n), dtype=dtype, device=device)
@@ -150,30 +163,29 @@ def key_shape(binding):
     experts, tokens, k, n = binding["shape"]
     return (
         f"{experts}x{tokens}x{k}x{n}"
-        f"_bits{binding['num_bits']}_act{binding['activation']}"
+        f"_bits{binding['num_bits']}"
+        f"_act{binding['activation']}_bias{int(binding['has_bias'])}"
     )
 
 
 def config(binding, dtype):
     experts, tokens, k, n = binding["shape"]
     bits = binding["num_bits"]
+    inputs = {
+        "output": {"shape": [experts * tokens, n], "dtype": str(dtype)},
+        "x": {"shape": [experts * tokens, k], "dtype": str(dtype)},
+        # Both widths expose the logical [E, K, N] shape; at 4 bit the binding
+        # and this port address the E*K*N/2 packed bytes by pointer.
+        "weights": {"shape": [experts, k, n], "dtype": "torch.uint8"},
+        "scales": {"shape": [experts, n], "dtype": str(dtype)},
+        "rows": {"shape": [experts], "dtype": "torch.int64"},
+        "num_bits": {"scalar": bits},
+        "activation": {"scalar": binding["activation"]},
+    }
+    if binding["has_bias"]:
+        inputs["biases"] = {"shape": [experts, n], "dtype": str(dtype)}
     return {
-        "inputs": {
-            "output": {"shape": [experts * tokens, n], "dtype": str(dtype)},
-            "x": {"shape": [experts * tokens, k], "dtype": str(dtype)},
-            # 4 bit: the binding needs an [E, K, N] view over the same
-            # E*K*N/2 packed bytes; report the logical packed tensor the
-            # benchmark builds.
-            "weights": {
-                "shape": [experts, k, n if bits == 8 else (n + 1) // 2],
-                "dtype": "torch.uint8" if bits == 4 else "torch.int8",
-            },
-            "scales": {"shape": [experts, n], "dtype": str(dtype)},
-            "biases": {"shape": [experts, n], "dtype": str(dtype)},
-            "rows": {"shape": [experts], "dtype": "torch.int64"},
-            "num_bits": {"scalar": bits},
-            "activation": {"scalar": binding["activation"]},
-        },
+        "inputs": inputs,
         "dims": {
             "experts": experts,
             "tokens_per_expert": tokens,
