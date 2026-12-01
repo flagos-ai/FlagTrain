@@ -287,6 +287,7 @@ def test_fused_mla_rope_inplace_review_regressions(case):
 
 
 @pytest.mark.fused_mla_rope_inplace
+@pytest.mark.fused_mla_rope_inplace_backward
 @pytest.mark.parametrize("remove_interleaving", [False, True])
 def test_mla_backward(remove_interleaving):
     args = list(_review_inputs("dense-rotation", flag_train.device))
