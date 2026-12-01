@@ -23,31 +23,10 @@ from benchmark.base import GenericBenchmark
 from benchmark.cases import BenchmarkCasePlan
 from benchmark.conftest import Config
 from benchmark.consts import BenchMode
-from tests.megatron.test_moe_aux_loss_auto_scaler_backward import (
-    DTYPES,
-    MoEAuxLossAutoScaler,
-)
+from tests.megatron.test_moe_aux_loss_auto_scaler import reference
+from tests.megatron.test_moe_aux_loss_auto_scaler_backward import DTYPES
 
 OP_NAME = "moe_aux_loss_auto_scaler"
-
-
-class _TorchAuxLossAutoScaler(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, output, aux_loss):
-        ctx.save_for_backward(aux_loss)
-        return output
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (aux_loss,) = ctx.saved_tensors
-        return grad_output, torch.ones_like(aux_loss)
-
-
-reference = (
-    MoEAuxLossAutoScaler.apply
-    if MoEAuxLossAutoScaler is not None
-    else _TorchAuxLossAutoScaler.apply
-)
 
 
 class OperatorBenchmark(GenericBenchmark):
