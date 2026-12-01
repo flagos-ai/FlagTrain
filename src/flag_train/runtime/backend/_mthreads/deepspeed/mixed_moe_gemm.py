@@ -105,8 +105,12 @@ def mixed_moe_gemm_kernel(
                 other=0,
             ).to(tl.int32)
             if NUM_BITS == 4:
+                # Nibbles are offset binary (q + 8), as in DeepSpeed.
                 nibbles = (quantized >> ((cols[None, :] % 2) * 4)) & 15
-                quantized = (nibbles ^ 8) - 8
+                quantized = nibbles - 8
+            else:
+                # Bytes are offset binary (q + 128), as in DeepSpeed.
+                quantized -= 128
             weights = (quantized.to(tl.float32) * scales[None, :]).to(inputs.dtype)
             accumulator += tl.dot(inputs, weights)
 
@@ -165,9 +169,13 @@ def _validate_inputs(
         raise TypeError("hidden_states must have dtype float16 or bfloat16")
     if output.dtype != hidden_states.dtype:
         raise TypeError("output and hidden_states must have the same dtype")
-    weight_dtypes = (torch.int8, torch.uint8) if num_bits == 4 else (torch.int8,)
-    if weights.dtype not in weight_dtypes:
-        raise TypeError("weights must be signed int8, or packed int8/uint8 for 4 bits")
+    # DeepSpeed's binding takes unsigned offset-binary bytes at both widths: one
+    # byte per weight (q + 128) at 8 bits, packed (q + 8) nibbles at 4 bits.
+    if weights.dtype != torch.uint8:
+        raise TypeError(
+            "weights must be uint8 offset-binary: (q + 128) bytes at 8 bits, "
+            "packed (q + 8) nibbles at 4 bits"
+        )
 
     m, k = hidden_states.shape
     n = output.shape[1]
@@ -175,7 +183,17 @@ def _validate_inputs(
     packed_n = triton.cdiv(n, 2) if num_bits == 4 else n
     if num_experts == 0:
         raise ValueError("at least one expert is required")
-    if output.shape[0] != m or weights.shape[1:] != (k, packed_n):
+    # At 4 bits the packed buffer can be passed either as its physical
+    # ``[E, K, ceil(N/2)]`` uint8 tensor or as DeepSpeed's logical ``[E, K, N]``
+    # view over that buffer. The kernel addresses the bytes by pointer and never
+    # consults the strides, exactly like the binding it mirrors.
+    logical_weight = num_bits == 4 and weights.shape[1:] == (k, n)
+    weight_widths = (n, packed_n) if num_bits == 4 else (n,)
+    if (
+        output.shape[0] != m
+        or weights.shape[1] != k
+        or weights.shape[2] not in weight_widths
+    ):
         raise ValueError("input, output, and quantized weight dimensions do not match")
     if scales.shape != (num_experts, n) or scales.dtype != hidden_states.dtype:
         raise ValueError("scales must have shape [experts, N] and the input dtype")
@@ -195,11 +213,15 @@ def _validate_inputs(
         t.device != hidden_states.device for t in tensors
     ):
         raise ValueError("all tensors must be on the same accelerator device")
-    contiguous_tensors = [weights, scales, total_rows_before_expert]
+    contiguous_tensors = [scales, total_rows_before_expert]
     if biases is not None:
         contiguous_tensors.append(biases)
     if any(not t.is_contiguous() for t in contiguous_tensors):
-        raise ValueError("weights, scales, biases, and row ends must be contiguous")
+        raise ValueError("scales, biases, and row ends must be contiguous")
+    # The logical 4-bit view is strided by construction (all experts share the
+    # packed buffer's base address); a physical packed tensor must be dense.
+    if not logical_weight and not weights.is_contiguous():
+        raise ValueError("weights must be contiguous")
     return m, n, k, num_experts
 
 
@@ -208,33 +230,42 @@ def mixed_moe_gemm(
     hidden_states,
     weights,
     scales,
-    biases,
     total_rows_before_expert,
+    biases=None,
+    *,
     num_bits,
     activation=6,
 ):
     """Weight-only quantized MoE GEMM, writing into ``output``.
 
-    Follows the argument order of DeepSpeed's ``mixed_moe_gemm`` binding.
-    MUSA uses this copy, which differs from the generic Triton kernel only in
-    disabling software pipelining. Activations are already ordered
-    by expert; this operator does not route tokens or combine top-k expert outputs.
+    The first six parameters follow DeepSpeed's ``MixedMoEGEMM.__call__``, which
+    takes ``total_rows_before_expert`` before the optional ``biases``. ``num_bits``
+    and ``activation`` are the class configuration upstream; a function has no
+    constructor, so they are keyword-only here. MUSA uses this copy, which differs
+    from the generic Triton kernel only in disabling software pipelining.
+    Activations are already ordered by expert; this operator does not route tokens
+    or combine top-k expert outputs.
 
     Args:
         output: FP16/BF16 output, shape [tokens, N], returned by identity.
         hidden_states: FP16/BF16 input, shape [tokens, K].
-        weights: Contiguous signed int8 [experts, K, N] for 8 bits, or
-            int8/uint8 [experts, K, ceil(N / 2)] for 4 bits. INT4 uses
-            two's-complement nibbles, with the even N column in the low nibble.
-            These are logical row-major weights, not CUTLASS-preprocessed bytes.
+        weights: uint8 [experts, K, N] for 8 bits, holding DeepSpeed's
+            offset-binary bytes (q + 128); at 4 bits either the physical
+            [experts, K, ceil(N / 2)] packed (q + 8) nibbles, with the even N
+            column in the low nibble, or DeepSpeed's logical [experts, K, N]
+            view over that same packed buffer. A logical 4-bit view need not be
+            contiguous: its strides are ignored and the kernel reads the packed
+            bytes through ``data_ptr()``, as the binding does. These are logical
+            row-major weights, not CUTLASS-preprocessed bytes.
         scales: Contiguous [experts, N], in the input dtype. Dequantized
             weights are rounded to the input dtype before multiplication.
-        biases: Optional contiguous [experts, N], in the input dtype.
         total_rows_before_expert: Contiguous int64 inclusive cumulative row
             ends, shape [experts]. Values must be nondecreasing, in [0, tokens],
             with the final value equal to tokens. Repeated ends allow empty
             experts. These value preconditions are not checked on the host,
             so calling the operator does not synchronize the device.
+        biases: Optional contiguous [experts, N], in the input dtype. Defaults
+            to ``None``.
         num_bits: 4 or 8; these are integer formats, not floating-point FP4/FP8.
         activation: DeepSpeed ActivationType value: GELU=0 (erf), RELU=1,
             SILU=2, IDENTITY=6. Bias and activation use FP32 accumulators.
