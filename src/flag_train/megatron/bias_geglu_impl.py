@@ -123,20 +123,30 @@ def _flatten_input(x):
 
     ``torch.ops.aten.view`` is used rather than ``x.view`` because Megatron-LM-FL
     patches ``torch.Tensor.view`` on NPU to copy a non-contiguous tensor first
-    (``plugin/platform/platform_npu.py``); going through the patched method
-    would silently accept a layout upstream Megatron rejects, while the aten op
-    keeps the same accept/reject set on every backend.
+    (``plugin/platform/platform_npu.py``). That patch does not cover every
+    vendor build -- MetaX mcPyTorch rewrites the aten op too and returns a copy
+    instead of raising -- so a real view is confirmed by its shared storage.
+    That keeps the same accept/reject set on every backend.
     """
     ori_shape = x.shape
     assert len(ori_shape) in [2, 3]
     try:
-        return torch.ops.aten.view(x, (-1, ori_shape[-1])), ori_shape
+        flat = torch.ops.aten.view(x, (-1, ori_shape[-1]))
     except RuntimeError as exc:
         raise ValueError(
             "bias_geglu input must be view-compatible with "
             f"[tokens, {ori_shape[-1]}], which Megatron's view rejects for this "
             f"layout: {exc}"
         ) from None
+    # A genuine view shares the input's storage; a replaced one has a freshly
+    # allocated buffer, which the storage pointer reveals.
+    if x.numel() != 0 and flat.data_ptr() != x.data_ptr():
+        raise ValueError(
+            "bias_geglu input must be view-compatible with "
+            f"[tokens, {ori_shape[-1]}], which Megatron's view rejects for this "
+            "layout: the backend replaced view with a copy"
+        )
+    return flat, ori_shape
 
 
 def _is_row_vector_bias(bias, y_shape):
