@@ -26,12 +26,10 @@ one scalar division per tile rather than a vector division per element.
 
 import logging
 
-import torch
 import triton
 import triton.language as tl
 
 from flag_train.megatron.bias_swiglu_impl import (
-    _MODE_PLAIN,
     _NUM_WARPS,
     _bias_swiglu_tile,
     _finish,
@@ -98,12 +96,10 @@ def _launch(prep):
     block = max(_MIN_BLOCK_SIZE, min(_BLOCK_SIZE, triton.next_power_of_2(prep.n_cols)))
     blocks_per_row = triton.cdiv(prep.n_cols, block)
     n_tiles = prep.rows * blocks_per_row
-    add_dtype = tl.float64 if prep.out_dtype == torch.float64 else tl.float32
-    compute_dtype = (
-        tl.float64
-        if prep.mode == _MODE_PLAIN and prep.out_dtype == torch.float64
-        else tl.float32
-    )
+    # The persistent kernel works in fp32; the shared tile keeps the dtype
+    # constexprs so both launches call it the same way.
+    add_dtype = tl.float32
+    compute_dtype = tl.float32
     # One program per vector core, far below Ascend's 65535-program coreDim
     # limit; the kernel's tile walk covers the rest.
     grid = (min(n_tiles, CORE_NUM),)
