@@ -344,6 +344,9 @@ def fused_topk_with_score_function(
         plan = _build_plan(num_experts, groups)
         _PLANS[ckey] = plan
     block_t, block_e, block_g, nb = plan
+    if sf == _SF_IDS["sqrtsoftplus"]:
+        # Multi-row sqrtsoftplus selection can emit empty rows on CANN 9.0.
+        block_t = 1
 
     scale = 1.0 if scaling_factor is None else float(scaling_factor)
     gs = (num_experts // groups) if groups > 0 else num_experts
