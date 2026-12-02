@@ -131,7 +131,9 @@ def _weight_buffer(signed, num_bits):
     size = experts * k * n // 2
     buffer = torch.zeros(size + 128, dtype=torch.uint8, device=signed.device)
     buffer[:size] = packed.reshape(-1)
-    return torch.as_strided(buffer, (experts, k, n), (0, 0, 1))
+    # return torch.as_strided(buffer, (experts, k, n), (0, 0, 1))
+    weight_3d = buffer[:size].view(-1, 1).repeat(1, 2).reshape(experts, k, n)
+    return weight_3d.contiguous()
 
 
 def build_inputs(binding, dtype, device):
@@ -174,9 +176,14 @@ def config(binding, dtype):
     inputs = {
         "output": {"shape": [experts * tokens, n], "dtype": str(dtype)},
         "x": {"shape": [experts * tokens, k], "dtype": str(dtype)},
-        # Both widths expose the logical [E, K, N] shape; at 4 bit the binding
-        # and this port address the E*K*N/2 packed bytes by pointer.
-        "weights": {"shape": [experts, k, n], "dtype": "torch.uint8"},
+        # 4 bit: the binding needs an [E, K, N] view over the same
+        # E*K*N/2 packed bytes; report the logical packed tensor the
+        # benchmark builds.
+        "weights": {
+            # "shape": [experts, k, n if bits == 8 else (n + 1) // 2],
+            "shape": [experts, k, n],
+            "dtype": "torch.uint8",
+        },
         "scales": {"shape": [experts, n], "dtype": str(dtype)},
         "rows": {"shape": [experts], "dtype": "torch.int64"},
         "num_bits": {"scalar": bits},
