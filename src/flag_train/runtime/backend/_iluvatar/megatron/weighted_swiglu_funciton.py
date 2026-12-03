@@ -24,35 +24,25 @@ import torch
 import triton
 import triton.language as tl
 
-__all__ = ["weighted_swiglu_funciton"]
+from flag_train.runtime import torch_device_fn
 
-# CUDA Triton ships libdevice under extra.cuda; FlagTree (Hygon/BW1000)
-# only provides the backend-neutral extra.libdevice.
+# Iluvatar Triton packages expose the exponent intrinsic under either layout.
 try:
     from triton.language.extra.cuda import libdevice
 except ImportError:
     from triton.language.extra import libdevice
 
-from flag_train.runtime import torch_device_fn
+__all__ = ["weighted_swiglu_funciton"]
 
 # ---------------------------------------------------------------------------
 # tunables
 # ---------------------------------------------------------------------------
-_STAGED_ROUND = True  # emulate the reference's per-op rounding to y.dtype
-_INTERLEAVED = False  # layout of the (gate, linear) pair inside the last dim
 _TARGET_ROWS = 4096  # preferred number of elements handled per program
 _MIN_PROGRAMS = 1056  # try to keep at least this many CTAs resident
 
 
 def _cdiv(a, b):
     return (a + b - 1) // b
-
-
-@triton.jit
-def _exp(value, USE_LIBDEVICE: tl.constexpr):
-    if USE_LIBDEVICE:
-        return libdevice.exp(value)
-    return tl.exp(value)
 
 
 @triton.jit
@@ -102,8 +92,6 @@ def _fwd_kernel(
     BLOCK: tl.constexpr,
     EVEN: tl.constexpr,
     STAGED: tl.constexpr,
-    INTERLEAVED: tl.constexpr,
-    USE_LIBDEVICE: tl.constexpr,
     RN16: tl.constexpr,
     DTK: tl.constexpr,
 ):
@@ -119,12 +107,8 @@ def _fwd_kernel(
             o_base = o_ptr + row64 * D
             for k in range(0, tl.cdiv(nchunks - pid_c, NSPLIT)):
                 offs = (pid_c + k * NSPLIT) * BLOCK + tl.arange(0, BLOCK)
-                if INTERLEAVED:
-                    goff = 2 * offs
-                    loff = 2 * offs + 1
-                else:
-                    goff = offs
-                    loff = offs + D
+                goff = offs
+                loff = offs + D
                 if EVEN:
                     g = tl.load(y_base + goff).to(tl.float32)
                     lin = tl.load(y_base + loff).to(tl.float32)
@@ -132,7 +116,7 @@ def _fwd_kernel(
                     msk = offs < D
                     g = tl.load(y_base + goff, mask=msk, other=0.0).to(tl.float32)
                     lin = tl.load(y_base + loff, mask=msk, other=0.0).to(tl.float32)
-                t = tl.div_rn(g, 1.0 + _exp(-g, USE_LIBDEVICE))
+                t = tl.div_rn(g, 1.0 + libdevice.exp(-g))
                 if STAGED:
                     t = _round_pf(t, DTK, RN16)
                     t = t * lin
@@ -160,8 +144,6 @@ def _bwd_kernel(
     BLOCK: tl.constexpr,
     EVEN: tl.constexpr,
     STAGED: tl.constexpr,
-    INTERLEAVED: tl.constexpr,
-    USE_LIBDEVICE: tl.constexpr,
     DO_DX: tl.constexpr,
     DO_DW: tl.constexpr,
     ATOMIC_DW: tl.constexpr,
@@ -182,12 +164,8 @@ def _bwd_kernel(
             acc = tl.zeros([BLOCK], tl.float32)
             for k in range(0, tl.cdiv(nchunks - pid_c, NSPLIT)):
                 offs = (pid_c + k * NSPLIT) * BLOCK + tl.arange(0, BLOCK)
-                if INTERLEAVED:
-                    goff = 2 * offs
-                    loff = 2 * offs + 1
-                else:
-                    goff = offs
-                    loff = offs + D
+                goff = offs
+                loff = offs + D
                 if EVEN:
                     g = tl.load(y_base + goff).to(tl.float32)
                     lin = tl.load(y_base + loff).to(tl.float32)
@@ -197,7 +175,7 @@ def _bwd_kernel(
                     g = tl.load(y_base + goff, mask=msk, other=0.0).to(tl.float32)
                     lin = tl.load(y_base + loff, mask=msk, other=0.0).to(tl.float32)
                     go = tl.load(go_base + offs, mask=msk, other=0.0).to(tl.float32)
-                den = 1.0 + _exp(-g, USE_LIBDEVICE)
+                den = 1.0 + libdevice.exp(-g)
                 s = tl.div_rn(1.0, den)
                 silu = tl.div_rn(g, den)
                 if STAGED:
@@ -235,14 +213,14 @@ def _bwd_kernel(
                     tl.store(gw_ptr + row, dw)
 
 
-def _plan(D, M, use_libdevice):
+def _plan(D, M):
     if D <= 256:
         BLOCK = 256
     elif D <= 512:
         BLOCK = 512
     elif D <= 1024:
         BLOCK = 1024
-    elif D <= 2048 or not use_libdevice:
+    elif D <= 2048:
         BLOCK = 2048
     else:
         BLOCK = 4096
@@ -262,38 +240,23 @@ _DTK = {torch.float16: 1, torch.bfloat16: 2, torch.float32: 0}
 
 
 def _staged(dtype):
-    return _STAGED_ROUND and dtype in (torch.float16, torch.bfloat16)
-
-
-def _weighted_swiglu(y, weights, use_libdevice):
-    if y.ndim == 0 or y.shape[-1] % 2:
-        raise ValueError("y must have an even final dimension")
-    if weights.shape != (*y.shape[:-1], 1):
-        raise ValueError("weights must contain one value per token")
-    if weights.device != y.device:
-        raise ValueError("weights and y must be on the same device")
-    if not y.is_contiguous():
-        y = y.contiguous()
-    if not weights.is_contiguous():
-        weights = weights.contiguous()
-    return _WeightedSwiGLU.apply(y, weights, use_libdevice)
+    return dtype in (torch.float16, torch.bfloat16)
 
 
 class _WeightedSwiGLU(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, weights, use_libdevice):
+    def forward(ctx, y, weights):
         D = y.shape[-1] // 2
         M = y.numel() // (2 * D) if D > 0 else 0
         out = torch.empty(y.shape[:-1] + (D,), dtype=y.dtype, device=y.device)
         dtk = _DTK[y.dtype]
         rn16 = _staged(y.dtype) and dtk == 1
-        ctx.use_libdevice = use_libdevice
         ctx.D = D
         ctx.M = M
         ctx.dtk = dtk
         ctx.rn16 = rn16
         if M > 0:
-            BLOCK, ROWS, NSPLIT, EVEN, warps = _plan(D, M, ctx.use_libdevice)
+            BLOCK, ROWS, NSPLIT, EVEN, warps = _plan(D, M)
             grid = (_cdiv(M, ROWS), NSPLIT)
             with torch_device_fn.device(y.device):
                 _fwd_kernel[grid](
@@ -307,8 +270,6 @@ class _WeightedSwiGLU(torch.autograd.Function):
                     BLOCK=BLOCK,
                     EVEN=EVEN,
                     STAGED=_staged(y.dtype),
-                    INTERLEAVED=_INTERLEAVED,
-                    USE_LIBDEVICE=ctx.use_libdevice,
                     RN16=rn16,
                     DTK=dtk,
                     num_warps=warps,
@@ -324,17 +285,16 @@ class _WeightedSwiGLU(torch.autograd.Function):
         need_y = ctx.needs_input_grad[0]
         need_w = ctx.needs_input_grad[1]
         if not need_y and not need_w:
-            return None, None, None
+            return None, None
         if M == 0:
             return (
                 torch.zeros_like(y) if need_y else None,
                 torch.zeros_like(weights) if need_w else None,
-                None,
             )
         go = grad_out
         if not go.is_contiguous():
             go = go.contiguous()
-        BLOCK, ROWS, NSPLIT, EVEN, warps = _plan(D, M, ctx.use_libdevice)
+        BLOCK, ROWS, NSPLIT, EVEN, warps = _plan(D, M)
         atomic = NSPLIT > 1
         grad_y = torch.empty_like(y) if need_y else y
         if need_w:
@@ -360,8 +320,6 @@ class _WeightedSwiGLU(torch.autograd.Function):
                     BLOCK=BLOCK,
                     EVEN=EVEN,
                     STAGED=_staged(y.dtype),
-                    INTERLEAVED=_INTERLEAVED,
-                    USE_LIBDEVICE=ctx.use_libdevice,
                     DO_DX=need_y,
                     DO_DW=need_w,
                     ATOMIC_DW=atomic,
@@ -374,8 +332,18 @@ class _WeightedSwiGLU(torch.autograd.Function):
             grad_w = grad_w.view(weights.shape)
         else:
             grad_w = None
-        return (grad_y if need_y else None), grad_w, None
+        return (grad_y if need_y else None), grad_w
 
 
 def weighted_swiglu_funciton(y, weights):
-    return _weighted_swiglu(y, weights, use_libdevice=True)
+    if y.ndim == 0 or y.shape[-1] % 2:
+        raise ValueError("y must have an even final dimension")
+    if weights.shape != (*y.shape[:-1], 1):
+        raise ValueError("weights must contain one value per token")
+    if weights.device != y.device:
+        raise ValueError("weights and y must be on the same device")
+    if not y.is_contiguous():
+        y = y.contiguous()
+    if not weights.is_contiguous():
+        weights = weights.contiguous()
+    return _WeightedSwiGLU.apply(y, weights)
