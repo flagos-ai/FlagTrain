@@ -104,7 +104,7 @@ ops:
   - Attention
   source: megatron.core.transformer.experimental_attention_variant.dsa
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: evoformer_attn
   description: Evoformer attention forward kernel (the backward pass is not ported).
   for:
@@ -162,7 +162,7 @@ ops:
   - Attention
   source: megatron.core.transformer.experimental_attention_variant.dsa
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: fused_gated_norm
   description: 'Fused RMSNorm over the trailing dim plus SiLU gating, with an optional
     zero-centered weight offset. Forward only; the normalised activation is materialised
@@ -268,7 +268,7 @@ ops:
   - Attention
   source: megatron.core.fusions.fused_mla_yarn_rope_apply
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: fused_mla_rope_inplace_backward
   description: Computes input gradients for in-place MLA rotary position embeddings.
   for:
@@ -282,7 +282,7 @@ ops:
   - Attention
   source: megatron.core.fusions.fused_mla_yarn_rope_apply
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: fused_pad_routing_map
   description: Pads a token-to-expert routing map to a multiple of pad_multiple.
   for:
@@ -385,7 +385,7 @@ ops:
   - MoE
   source: transformer_engine.pytorch.router
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: grouped_linear
   description: Applies separate linear projections to groups of input rows.
   for:
@@ -399,7 +399,7 @@ ops:
   - Linear
   source: transformer_engine.pytorch.module.grouped_linear
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: l2_normalization
   description: Last-dimension L2 normalization with first-order input gradients.
   for:
@@ -498,7 +498,7 @@ ops:
   - MoE
   source: megatron.core.transformer.moe.moe_utils
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: moe_aux_loss_auto_scaler_backward
   description: Passes through the output gradient and scales the MoE auxiliary loss gradient.
   for:
@@ -512,7 +512,7 @@ ops:
   - MoE
   source: megatron.core.transformer.moe.moe_utils
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: moe_chunk_sort
   description: Reorders contiguous MoE token chunks by index.
   for:
@@ -526,7 +526,7 @@ ops:
   - MoE
   source: transformer_engine.pytorch.permutation
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: moe_permute_mask_map
   description: Groups tokens by expert using a routing mask and returns their row mapping.
   for:
@@ -540,7 +540,7 @@ ops:
   - MoE
   source: transformer_engine.pytorch.permutation
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: moe_unpermute_mask_map
   description: Restores token order from the expert row mapping with optional routing weights.
   for:
@@ -554,7 +554,7 @@ ops:
   - MoE
   source: transformer_engine.pytorch.permutation
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: mtp_loss_auto_scaler
   description: Scales the MTP loss gradient using an explicit scale buffer per autograd graph.
   for:
@@ -679,7 +679,7 @@ ops:
   - MoE
   source: megatron.core.transformer.moe.moe_utils.RouterGatingLinearFunction
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
 - id: scaled_masked_softmax_cuda_backward
   description: 'Gradient of the scaled masked softmax with respect to the scores:
     scale * y * (dy - sum(dy * y)) over the key axis.'
@@ -814,4 +814,4 @@ ops:
   - Activation
   source: megatron.core.fusions.fused_bias_swiglu
   stages:
-  - beta: '0.0.0'
+  - stable: '0.0.0'
