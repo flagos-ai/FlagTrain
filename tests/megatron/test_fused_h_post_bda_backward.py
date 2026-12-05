@@ -81,12 +81,6 @@ def _make_inputs(s, b, n, channels, dtype, with_bias):
     )
 
 
-def _reference_copy(tensor):
-    if tensor is None:
-        return None
-    return utils.to_reference(tensor).clone()
-
-
 def _ref_h_post_bda(h_res, original_residual, h_post, x, bias=None):
     s, b, n, channels = original_residual.shape
     with _strict_fp32_matmul():
@@ -241,7 +235,7 @@ def test_backward_matches_reference(dtype, s, b, n, channels, with_bias):
     grad_output = _rand((s, b, n, channels), dtype)
     actual = flag_train.megatron.fused_h_post_bda_backward(grad_output, *inputs)
     expected = tuple(
-        _reference_copy(grad) for grad in reference_op(grad_output, *inputs)
+        utils.to_reference(grad) for grad in reference_op(grad_output, *inputs)
     )
 
     assert len(actual) == len(expected) == len(_GRADIENT_NAMES)
@@ -265,7 +259,8 @@ def test_backward_megatron_native_matches_torch_composition(with_bias):
     grad_output = _rand((2, 3, 4, 130), torch.bfloat16)
     actual = reference_op(grad_output, *inputs)
     expected = tuple(
-        _reference_copy(grad) for grad in _ref_h_post_bda_backward(grad_output, *inputs)
+        utils.to_reference(grad)
+        for grad in _ref_h_post_bda_backward(grad_output, *inputs)
     )
 
     for name, actual_grad, expected_grad in zip(_GRADIENT_NAMES, actual, expected):
@@ -282,7 +277,7 @@ def test_backward_split_c_matches_reference(dtype, with_bias):
     grad_output = _rand((s, b, n, channels), dtype)
     actual = flag_train.megatron.fused_h_post_bda_backward(grad_output, *inputs)
     expected = tuple(
-        _reference_copy(grad) for grad in reference_op(grad_output, *inputs)
+        utils.to_reference(grad) for grad in reference_op(grad_output, *inputs)
     )
 
     for name, actual_grad, expected_grad in zip(_GRADIENT_NAMES, actual, expected):
@@ -322,7 +317,7 @@ def test_backward_accepts_non_contiguous_inputs(s, b, n, channels):
     grad_output = _non_contiguous(_rand((s, b, n, channels), torch.bfloat16))
     actual = flag_train.megatron.fused_h_post_bda_backward(grad_output, *inputs)
     expected = tuple(
-        _reference_copy(grad)
+        utils.to_reference(grad)
         for grad in reference_op(*_contiguous((grad_output, *inputs)))
     )
 
@@ -343,7 +338,7 @@ def _assert_backward_matches(s, b, n, channels, dtype, with_bias, label):
     grad_output = _rand((s, b, n, channels), dtype)
     actual = flag_train.megatron.fused_h_post_bda_backward(grad_output, *inputs)
     expected = tuple(
-        _reference_copy(grad) for grad in reference_op(grad_output, *inputs)
+        utils.to_reference(grad) for grad in reference_op(grad_output, *inputs)
     )
     for name, actual_grad, expected_grad in zip(_GRADIENT_NAMES, actual, expected):
         _assert_close(actual_grad, expected_grad, dtype, f"{label} {name}")
@@ -444,7 +439,10 @@ def test_backward_ascend_bias_gradient_semantics():
                 )
             else:
                 _assert_close(
-                    actual[4], _reference_copy(expected_bias), dtype, "independent bias"
+                    actual[4],
+                    utils.to_reference(expected_bias),
+                    dtype,
+                    "independent bias",
                 )
 
     # Dot single-row path: the bias gradient equals the single g_x row exactly.
