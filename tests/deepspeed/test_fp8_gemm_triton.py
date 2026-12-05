@@ -3,26 +3,61 @@
 """Check FP8 GEMM through its public interface against independent arithmetic."""
 
 import contextlib
-import functools
+import io
 import math
 import warnings
 
 import pytest
 import torch
-from triton.runtime.errors import OutOfResources
 
 import flag_train
 
 from .. import accuracy_utils as utils
 
 pytestmark = pytest.mark.fp8_gemm_triton
+
 DTYPES = (torch.bfloat16,)
-CORE_M = (1, 2, 4, 8, 16, 17, 32, 48, 64, 96, 128, 256, 512, 1024, 2048)
-CORE_K = 4096
-CORE_N = 8192
 CORE_GROUP_SIZE = 128
 ATOL = {torch.bfloat16: 0.025}
-LARGE_M = (256, 512, 1024, 2048)
+
+# Must match the performance cases in benchmark/deepspeed/test_fp8_gemm_triton.py.
+# Every M stays below 256: the upstream wrapper switches to 256x128 tiles at
+# M >= 256 and requests more shared memory than an H800 block has.
+PERF_CASES = (
+    (16, 5120, 13824),  # Llama-3 13B MLP, decode batch
+    (255, 11008, 4096),  # Llama-2/3 7B down projection, largest supported batch
+    (64, 4096, 14336),  # Mixtral expert, small batch
+    (1, 4096, 11008),  # tiny decode
+    (33, 2048, 4096),  # just past the 32-row tile
+    (129, 5120, 8192),  # just past one 128-row tile
+    (255, 4096, 12288),  # largest supported M, fused QKV
+    (255, 7168, 2048),  # large K, small N
+    (128, 4096, 28672),  # wide N
+    (255, 8192, 11008),  # large K
+    (64, 3584, 18944),  # Qwen-2.5 7B MLP
+)
+
+# Extra functional coverage around the DeepSpeed tile boundaries (M=16, 32,
+# 64, 128) and over small K/N. Every M stays below 256, and K/N stay
+# multiples of the 128-element quantization group so the upstream scale
+# layout is valid.
+EXTRA_CASES = (
+    (2, 4096, 4096),  # smallest multi-row decode
+    (17, 4096, 8192),  # just past the 16-row tile
+    (32, 4096, 8192),  # at the 32-row tile
+    (48, 4096, 8192),  # middle of the 32-64-row range
+    (96, 4096, 8192),  # middle of the 64-128-row range
+    (127, 4096, 8192),  # last row before the 128-row tile
+    (5, 128, 256),  # minimum K of one group, two N groups
+    (64, 1024, 1024),  # small square
+)
+
+CORE_CASES = PERF_CASES + EXTRA_CASES
+
+# Upstream DeepSpeed's fp8 GEMM is a CUDA extension: only the NVIDIA backend
+# runs it, both as the reference and as a subject of its own check. Every other
+# vendor compares FlagTrain against the torch oracle only.
+_DEEPSPEED_BASELINE_VENDORS = {"nvidia"}
 
 
 def make_test_inputs(m, k, n, dtype, group_size, device):
@@ -37,6 +72,11 @@ def make_test_inputs(m, k, n, dtype, group_size, device):
     return x.to(device), weight.to(device), scale.to(device)
 
 
+def _to_device(*tensors):
+    """Move host-built operands to the active backend device."""
+    return tuple(t.to(flag_train.device) for t in tensors)
+
+
 @contextlib.contextmanager
 def strict_matmul_context():
     """Keep reference FP32 accumulation precise and restore process settings."""
@@ -44,12 +84,12 @@ def strict_matmul_context():
     if torch.device(flag_train.device).type != "cuda":
         yield
         return
+    backend = torch.backends.cuda.matmul
     names = (
         "allow_tf32",
         "allow_fp16_reduced_precision_reduction",
         "allow_bf16_reduced_precision_reduction",
     )
-    backend = torch.backends.cuda.matmul
     previous = {
         name: getattr(backend, name) for name in names if hasattr(backend, name)
     }
@@ -77,10 +117,9 @@ def decode_custom_e4m3(weight, scale, group_size, dtype):
         sign = 1.0 - 2.0 * ((codes >> 7) & 1).to(torch.float32)
         exponent = (codes >> 3) & 15
         mantissa = codes & 7
-        # (1 + mantissa/8) * 2**(exponent-7), evaluated exactly.
-        # Device exp2 can approximate even integer powers of two. The largest
-        # shifted integer is 15 << 15, exactly representable in int32/FP32.
-        # This remains an arithmetic oracle, independent of kernel bitcasts.
+        # (1 + mantissa/8) * 2**(exponent-7), evaluated exactly: shifting the
+        # integer is exact in int32/FP32, while device exp2 may approximate even
+        # integer powers of two. This stays independent of the kernel's bitcasts.
         magnitude = ((8 + mantissa) << exponent).to(torch.float32) * (1.0 / 1024)
         unscaled = sign * magnitude
         groups = (
@@ -93,8 +132,7 @@ def decode_custom_e4m3(weight, scale, group_size, dtype):
             // group_size
         )
         # The kernel multiplies in FP32 before rounding to the operand dtype.
-        # E4M3 values are exactly representable; explicitly reproduce the FP32
-        # product rounding, avoiding FP64->FP16 double-rounding differences.
+        # Reproducing that ordering avoids an FP64->FP16 double rounding.
         decoded[start : start + 128] = (unscaled.float() * scales[groups]).to(dtype)
     return decoded
 
@@ -106,33 +144,47 @@ def torch_reference(x, weight, scale, group_size):
     return (x.float() @ decoded.float()).to(x.dtype)
 
 
-@functools.lru_cache(maxsize=1)
 def _load_deepspeed_fp8_gemm():
+    """``(op, reason)``: upstream ``matmul_fp8_triton`` on NVIDIA, else ``None``."""
+    if flag_train.vendor_name not in _DEEPSPEED_BASELINE_VENDORS:
+        return None, "runs only on the NVIDIA backend"
     try:
-        from deepspeed.ops.fp_quantizer.fp8_gemm_triton import matmul_fp8_triton
+        # Importing DeepSpeed probes every op builder and prints a warning for
+        # each CUDA extension when the image has no nvcc. The pure-Triton
+        # kernel used here needs none of them, so keep that expected probe
+        # output out of the test log.
+        with contextlib.redirect_stdout(io.StringIO()):
+            from deepspeed.ops.fp_quantizer.fp8_gemm_triton import matmul_fp8_triton
     except Exception as exc:
         warnings.warn(
-            f"DeepSpeed FP8 GEMM could not be loaded: {exc!r}; using Torch.",
+            f"{flag_train.vendor_name!r} is expected to use DeepSpeed's "
+            f"fp8_gemm_triton as a reference, but it could not be loaded: "
+            f"{exc!r}. Falling back to the torch reference only.",
             stacklevel=2,
         )
-        return None
-    return matmul_fp8_triton
+        return None, f"could not be loaded: {exc!r}"
+    return matmul_fp8_triton, None
+
+
+_DEEPSPEED_FP8_GEMM, _DEEPSPEED_REASON = _load_deepspeed_fp8_gemm()
+
+requires_deepspeed_reference = pytest.mark.skipif(
+    _DEEPSPEED_FP8_GEMM is None,
+    reason=f"DeepSpeed's fp8_gemm_triton reference {_DEEPSPEED_REASON}.",
+)
 
 
 def core_reference(x, weight, scale, group_size):
-    # Honor --ref=cpu. Edge tests use the arithmetic reference for layouts
-    # outside the upstream kernel's aligned BF16 contract.
-    upstream = None if utils.TO_CPU else _load_deepspeed_fp8_gemm()
-    if upstream is not None:
-        try:
-            return upstream(x, weight, scale, group_size), "deepspeed"
-        except (OutOfResources, NotImplementedError) as exc:
-            warnings.warn(
-                f"DeepSpeed FP8 GEMM unavailable for {tuple(x.shape)}: "
-                f"{exc!r}; using Torch.",
-                stacklevel=2,
-            )
+    """``(reference, name)``: upstream DeepSpeed when it may run, else torch."""
+    if _DEEPSPEED_FP8_GEMM is not None and not utils.TO_CPU:
+        return _DEEPSPEED_FP8_GEMM(x, weight, scale, group_size), "deepspeed"
     return torch_reference(x, weight, scale, group_size), "torch"
+
+
+def _mean_relative_error(actual, reference, *, upcast):
+    if upcast:
+        actual, reference = actual.float(), reference.float()
+    return ((actual - reference).abs() / (actual.abs() + 1e-5)).mean().item()
 
 
 def assert_fp8_close(actual, reference, *, mean_relative=True):
@@ -143,29 +195,18 @@ def assert_fp8_close(actual, reference, *, mean_relative=True):
     it is fixed before testing, not scaled by K or observed output errors.
     """
     actual, reference = utils.to_reference(actual), utils.to_reference(reference)
-    assert bool(
-        torch.isfinite(actual).all()
-    ), "candidate/baseline contains nonfinite values"
-    assert bool(torch.isfinite(reference).all()), "reference contains nonfinite values"
-    utils.train_assert_close(
-        utils.to_reference(actual),
-        utils.to_reference(reference),
-        actual.dtype,
-        atol=ATOL[actual.dtype],
-    )
+    assert torch.isfinite(actual).all(), "candidate/baseline has nonfinite values"
+    assert torch.isfinite(reference).all(), "reference has nonfinite values"
+    utils.train_assert_close(actual, reference, actual.dtype, atol=ATOL[actual.dtype])
     if mean_relative and actual.numel():
-        upstream_error = (
-            ((actual - reference).abs() / (actual.abs() + 1e-5)).sum() / actual.numel()
-        ).item()
-        assert (
-            upstream_error < 0.004
-        ), f"upstream mean relative error {upstream_error:.8g} must be <0.004"
-        error = (
-            ((actual.float() - reference.float()).abs() / (actual.float().abs() + 1e-5))
-            .mean()
-            .item()
-        )
+        error = _mean_relative_error(actual, reference, upcast=False)
+        assert error < 0.004, f"mean relative error {error:.8g} must be <0.004"
+        error = _mean_relative_error(actual, reference, upcast=True)
         assert error < 0.004, f"FP32 mean relative error {error:.8g} must be <0.004"
+
+
+def assert_fp8_equal(actual, reference):
+    utils.train_assert_equal(utils.to_reference(actual), utils.to_reference(reference))
 
 
 @pytest.mark.parametrize("zero_scale", (False, True))
@@ -178,13 +219,11 @@ def test_fp8_gemm_triton_large_decoder_codes(zero_scale):
     scale[::7] = 0
     if zero_scale:
         scale.zero_()
-    x, weight, scale = (t.to(flag_train.device) for t in (x, weight, scale))
+    x, weight, scale = _to_device(x, weight, scale)
     actual = flag_train.deepspeed.fp8_gemm_triton(x, weight, scale, 128)
     reference = torch_reference(x, weight, scale, 128)
     if zero_scale:
-        utils.train_assert_equal(
-            utils.to_reference(actual), utils.to_reference(reference)
-        )
+        assert_fp8_equal(actual, reference)
     else:
         assert_fp8_close(actual, reference, mean_relative=False)
 
@@ -219,29 +258,52 @@ def fp8_environment():
         yield
 
 
-@pytest.fixture(
-    scope="module",
-    params=[
-        pytest.param((m, dtype), id=f"M{m}-{str(dtype).removeprefix('torch.')}")
-        for dtype in DTYPES
-        for m in CORE_M
-    ],
-)
-def core_case(request):
-    m, dtype = request.param
-    x, weight, scale = make_test_inputs(
-        m, CORE_K, CORE_N, dtype, CORE_GROUP_SIZE, flag_train.device
+_CORE_PARAMS = [
+    pytest.param(
+        (m, k, n, dtype),
+        id=f"M{m}-K{k}-N{n}-{str(dtype).removeprefix('torch.')}",
     )
+    for dtype in DTYPES
+    for m, k, n in CORE_CASES
+]
+
+
+@pytest.fixture(scope="module", params=_CORE_PARAMS)
+def core_inputs(request):
+    m, k, n, dtype = request.param
+    return make_test_inputs(m, k, n, dtype, CORE_GROUP_SIZE, flag_train.device)
+
+
+@pytest.fixture(scope="module")
+def core_case(core_inputs):
+    x, weight, scale = core_inputs
     reference, reference_name = core_reference(x, weight, scale, CORE_GROUP_SIZE)
     return x, weight, scale, reference, reference_name
 
 
 def test_fp8_gemm_triton_candidate_vs_reference(core_case, record_property):
-    """Prefer DeepSpeed for the aligned BF16 shapes."""
+    """DeepSpeed on NVIDIA; the torch oracle on every other backend."""
     x, weight, scale, reference, reference_name = core_case
     record_property("reference", reference_name)
-    record_property("shape_group", "large-m" if x.shape[0] in LARGE_M else "base")
     actual = flag_train.deepspeed.fp8_gemm_triton(x, weight, scale, CORE_GROUP_SIZE)
+    assert_fp8_close(actual, reference)
+
+
+@requires_deepspeed_reference
+def test_fp8_gemm_triton_flagtrain_vs_deepspeed(core_inputs):
+    """NVIDIA: the candidate must match the upstream kernel on every shape."""
+    x, weight, scale = core_inputs
+    expected = _DEEPSPEED_FP8_GEMM(x, weight, scale, CORE_GROUP_SIZE)
+    actual = flag_train.deepspeed.fp8_gemm_triton(x, weight, scale, CORE_GROUP_SIZE)
+    assert_fp8_close(actual, expected)
+
+
+@requires_deepspeed_reference
+def test_fp8_gemm_triton_deepspeed_vs_torch(core_inputs):
+    """NVIDIA: check the upstream baseline itself against the torch oracle."""
+    x, weight, scale = core_inputs
+    actual = _DEEPSPEED_FP8_GEMM(x, weight, scale, CORE_GROUP_SIZE)
+    reference = torch_reference(x, weight, scale, CORE_GROUP_SIZE)
     assert_fp8_close(actual, reference)
 
 
@@ -286,6 +348,52 @@ EDGE_CASES = (
     ("empty_k", 3, 0, 19, 7),
 )
 
+# Cases whose result must match the oracle bit for bit.
+_EXACT_EDGE_CASES = frozenset(
+    ("all_256_codes", "zero_scale", "empty_m", "empty_n", "empty_k")
+)
+
+
+def _edge_inputs(name, m, k, n, group_size, dtype):
+    """Host-built operands for one edge case, then moved to the device.
+
+    Building on the CPU keeps the same bytes on every vendor, including those
+    without device RNG.
+    """
+    generator = torch.Generator(device="cpu").manual_seed(20260922)
+    noncontiguous = name.startswith("noncontiguous_activation")
+    shape = (k, m) if noncontiguous else (m, k)
+    x = (torch.randn(shape, generator=generator) * 0.5).to(dtype)
+    if noncontiguous:
+        x = x.t()
+        assert not x.is_contiguous()
+
+    index = torch.arange(k * n)
+    codes = (index * 73 + 19) % 256
+    groups = (k * n + group_size - 1) // group_size
+    scales = (8 + 2 * (torch.arange(groups) % 4)).float() / 1024
+
+    if name == "all_256_codes":
+        x.fill_(1)
+        codes = index % 256
+        scales.fill_(1 / 128)
+    elif name == "negative_activations_and_codes":
+        x = -x.abs() - 0.03125
+        codes = 128 + ((index * 37 + 11) % 128)
+    elif name == "zero_scale":
+        scales.zero_()
+    elif name == "large_decoded_range":
+        x *= 0.25
+        choices = torch.tensor([0x7F, 0xFF, 0x78, 0xF8, 0, 0x80])
+        codes = choices[index % choices.numel()]
+        scales = torch.tensor([0.25, 0.5, 0.75, 1.0])[torch.arange(groups) % 4]
+
+    weight = codes.to(torch.uint8).reshape(k, n).contiguous()
+    # Cover both the usual [groups, 1] layout and a flat scale tensor.
+    if name != "group_crosses_n_tile":
+        scales = scales.reshape(groups, 1)
+    return _to_device(x, weight, scales)
+
 
 def test_fp8_gemm_triton_oracle_contract():
     codes = torch.arange(256, device=flag_train.device).to(torch.uint8).reshape(1, 256)
@@ -297,7 +405,7 @@ def test_fp8_gemm_triton_oracle_contract():
     assert values[120].item() == 2.0  # exponent 15 is finite
     assert values[127].item() == 3.75
     assert values[255].item() == -3.75
-    assert bool(torch.isfinite(values).all())
+    assert torch.isfinite(values).all()
     utils.train_assert_equal(values[:128], -values[128:])
     # Check every encoding exactly against scalar arithmetic, including on
     # backends whose floating-point exp2 is not exact at integer exponents.
@@ -320,52 +428,17 @@ def test_fp8_gemm_triton_oracle_contract():
     "name,m,k,n,group_size", EDGE_CASES, ids=[c[0] for c in EDGE_CASES]
 )
 def test_fp8_gemm_triton_edges(name, m, k, n, group_size, dtype):
-    # Build the same bytes on every vendor, including those without device RNG.
-    device = "cpu"
-    generator = torch.Generator(device="cpu").manual_seed(20260922)
-    noncontiguous = name.startswith("noncontiguous_activation")
-    shape = (k, m) if noncontiguous else (m, k)
-    x = (torch.randn(shape, device=device, generator=generator) * 0.5).to(dtype)
-    if noncontiguous:
-        x = x.t()
-        assert not x.is_contiguous()
-    index = torch.arange(k * n, device=device)
-    codes = (index * 73 + 19) % 256
-    groups = triton_cdiv(k * n, group_size)
-    scales = (8 + 2 * (torch.arange(groups, device=device) % 4)).float() / 1024
-    if name == "all_256_codes":
-        x.fill_(1)
-        codes = index % 256
-        scales.fill_(1 / 128)
-    elif name == "negative_activations_and_codes":
-        x = -x.abs() - 0.03125
-        codes = 128 + ((index * 37 + 11) % 128)
-    elif name == "zero_scale":
-        scales.zero_()
-    elif name == "large_decoded_range":
-        x *= 0.25
-        choices = torch.tensor([0x7F, 0xFF, 0x78, 0xF8, 0, 0x80], device=device)
-        codes = choices[index % choices.numel()]
-        scales = torch.tensor([0.25, 0.5, 0.75, 1.0], device=device)[
-            torch.arange(groups, device=device) % 4
-        ]
-    weight = codes.to(torch.uint8).reshape(k, n).contiguous()
-    # Cover both the usual [groups, 1] layout and a flat scale tensor.
-    if name != "group_crosses_n_tile":
-        scales = scales.reshape(groups, 1)
-    x, weight, scales = (t.to(flag_train.device) for t in (x, weight, scales))
+    x, weight, scales = _edge_inputs(name, m, k, n, group_size, dtype)
     reference = torch_reference(x, weight, scales, group_size)
     actual = flag_train.deepspeed.fp8_gemm_triton(x, weight, scales, group_size)
-    if name in ("all_256_codes", "zero_scale", "empty_m", "empty_n", "empty_k"):
-        utils.train_assert_equal(
-            utils.to_reference(actual), utils.to_reference(reference)
-        )
+    if name in _EXACT_EDGE_CASES:
+        assert_fp8_equal(actual, reference)
     elif name == "large_decoded_range":
         # Retain the predeclared standalone large-range policy, not an observed
         # error-derived tolerance. Atol grows with the reference RMS only here.
         rms = reference.cpu().double().square().mean().sqrt().item()
         factor = 0.004 if dtype == torch.bfloat16 else 0.0005
-        assert bool(torch.isfinite(actual).all())
+        assert torch.isfinite(actual).all()
         utils.train_assert_close(
             utils.to_reference(actual),
             utils.to_reference(reference),
@@ -374,10 +447,6 @@ def test_fp8_gemm_triton_edges(name, m, k, n, group_size, dtype):
         )
     else:
         assert_fp8_close(actual, reference, mean_relative=False)
-
-
-def triton_cdiv(a, b):
-    return (a + b - 1) // b
 
 
 INVALID_CASES = (
@@ -397,6 +466,29 @@ INVALID_CASES = (
     ("noncontiguous_scale", ValueError),
 )
 
+# Each entry turns the valid operands into the one invalid variant it names.
+_INVALID_MUTATIONS = {
+    "float32_activation": lambda x, w, s, g: (x.float(), w, s, g),
+    "int8_weight": lambda x, w, s, g: (x, w.to(torch.int8), s, g),
+    "float16_scale": lambda x, w, s, g: (x, w, s.half(), g),
+    "rank1_activation": lambda x, w, s, g: (x.reshape(-1), w, s, g),
+    "rank1_weight": lambda x, w, s, g: (x, w.reshape(-1), s, g),
+    "incompatible_k": lambda x, w, s, g: (x[:, :2], w, s, g),
+    "wrong_scale_count": lambda x, w, s, g: (x, w, s[:-1], g),
+    "zero_group": lambda x, w, s, g: (x, w, s, 0),
+    "negative_group": lambda x, w, s, g: (x, w, s, -4),
+    "float_group": lambda x, w, s, g: (x, w, s, 4.0),
+    "bool_group": lambda x, w, s, g: (x, w, s, True),
+    "cpu_activation": lambda x, w, s, g: (x.cpu(), w, s, g),
+    "noncontiguous_weight": lambda x, w, s, g: (x, w.t().contiguous().t(), s, g),
+    "noncontiguous_scale": lambda x, w, s, g: (
+        x,
+        w,
+        torch.full((8,), 1 / 128, dtype=torch.float32, device=x.device)[::2],
+        g,
+    ),
+}
+
 
 @pytest.mark.parametrize("case,error", INVALID_CASES, ids=[c[0] for c in INVALID_CASES])
 def test_fp8_gemm_triton_invalid_inputs(case, error):
@@ -404,34 +496,6 @@ def test_fp8_gemm_triton_invalid_inputs(case, error):
     x = torch.ones((2, 3), dtype=torch.bfloat16, device=device)
     weight = torch.arange(15, device=device).to(torch.uint8).reshape(3, 5)
     scale = torch.full((4, 1), 1 / 128, dtype=torch.float32, device=device)
-    group = 4
-    if case == "float32_activation":
-        x = x.float()
-    elif case == "int8_weight":
-        weight = weight.to(torch.int8)
-    elif case == "float16_scale":
-        scale = scale.half()
-    elif case == "rank1_activation":
-        x = x.reshape(-1)
-    elif case == "rank1_weight":
-        weight = weight.reshape(-1)
-    elif case == "incompatible_k":
-        x = x[:, :2]
-    elif case == "wrong_scale_count":
-        scale = scale[:-1]
-    elif case == "zero_group":
-        group = 0
-    elif case == "negative_group":
-        group = -4
-    elif case == "float_group":
-        group = 4.0
-    elif case == "bool_group":
-        group = True
-    elif case == "cpu_activation":
-        x = x.cpu()
-    elif case == "noncontiguous_weight":
-        weight = weight.t().contiguous().t()
-    elif case == "noncontiguous_scale":
-        scale = torch.full((8,), 1 / 128, dtype=torch.float32, device=device)[::2]
+    x, weight, scale, group = _INVALID_MUTATIONS[case](x, weight, scale, 4)
     with pytest.raises(error):
         flag_train.deepspeed.fp8_gemm_triton(x, weight, scale, group)
