@@ -14,6 +14,7 @@
 """Correctness tests for fused mHC H_post BDA forward."""
 
 import contextlib
+import importlib
 
 import pytest
 import torch
@@ -78,12 +79,6 @@ def _make_inputs(s, b, n, channels, dtype, with_bias):
     )
 
 
-def _reference_copy(tensor):
-    if tensor is None:
-        return None
-    return utils.to_reference(tensor).clone()
-
-
 def _ref_h_post_bda(h_res, original_residual, h_post, x, bias=None):
     s, b, n, channels = original_residual.shape
     with _strict_fp32_matmul():
@@ -120,6 +115,59 @@ _ASCEND_ONLY = pytest.mark.skipif(
     reason="Exercises an Ascend-specific kernel path",
 )
 
+# Autotune sweeps dominate this file's runtime: each (C, N, dtype) key
+# benchmarks up to 48 configs per kernel for both the operator and the Megatron
+# reference, which pushes a cold run past 30 minutes. Since the sweep only
+# picks a launch configuration and the numerical checks are unchanged, both
+# sides are bounded to this representative subset. It spans every
+# BLOCK_C/BLOCK_S size and keeps BLOCK_C=256/512, num_warps=2 configs that the
+# NVIDIA REUSE_INPUT prune accepts.
+_AUTOTUNE_CONFIG_SUBSET = {
+    (64, 1, 4),
+    (128, 2, 8),
+    (256, 1, 2),
+    (256, 4, 4),
+    (256, 8, 8),
+    (512, 1, 2),
+}
+
+
+def _autotune_tuners():
+    tuners = []
+    module = importlib.import_module(
+        flag_train.megatron.fused_h_post_bda_forward.__module__
+    )
+    tuners += [module._triton_hpb_fwd_kernel.fn]
+    try:
+        reference = importlib.import_module("megatron.core.fusions.fused_mhc_kernels")
+        tuners += [reference._triton_hpb_fwd_kernel]
+    except Exception:
+        pass
+    return tuners
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _bounded_autotune_space():
+    tuners = _autotune_tuners()
+    original = [tuner.configs for tuner in tuners]
+    for tuner in tuners:
+        tuner.configs = [
+            config
+            for config in tuner.configs
+            if (
+                config.kwargs["BLOCK_C"],
+                config.kwargs["BLOCK_S"],
+                config.num_warps,
+            )
+            in _AUTOTUNE_CONFIG_SUBSET
+        ]
+        assert tuner.configs, "autotune subset matched no configs"
+    try:
+        yield
+    finally:
+        for tuner, configs in zip(tuners, original):
+            tuner.configs = configs
+
 
 def _assert_close(actual, expected, dtype, name):
     atol, _ = _tolerances(dtype)
@@ -153,7 +201,7 @@ def test_forward_matches_reference(dtype, s, b, n, channels, with_bias):
     torch.manual_seed(2026)
     inputs = _make_inputs(s, b, n, channels, dtype, with_bias)
     actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-    expected = _reference_copy(reference_op(*inputs))
+    expected = utils.to_reference(reference_op(*inputs))
     _assert_close(actual, expected, dtype, "output")
 
 
@@ -167,7 +215,7 @@ def test_forward_megatron_native_matches_torch_composition(with_bias):
     torch.manual_seed(2026)
     inputs = _make_inputs(2, 3, 4, 130, torch.bfloat16, with_bias)
     actual = reference_op(*inputs)
-    expected = _reference_copy(_ref_h_post_bda(*inputs))
+    expected = utils.to_reference(_ref_h_post_bda(*inputs))
     _assert_close(actual, expected, torch.bfloat16, "native output")
 
 
@@ -178,7 +226,7 @@ def test_forward_medium_shapes_match_reference(dtype, with_bias):
     torch.manual_seed(2026)
     inputs = _make_inputs(64, 8, 4, 4099, dtype, with_bias)
     actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-    expected = _reference_copy(reference_op(*inputs))
+    expected = utils.to_reference(reference_op(*inputs))
     _assert_close(actual, expected, dtype, "medium-shape output")
 
 
@@ -212,7 +260,7 @@ def test_forward_accepts_non_contiguous_inputs():
         for tensor in _make_inputs(2, 1, 4, 130, torch.bfloat16, with_bias=True)
     )
     actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-    expected = _reference_copy(reference_op(*_contiguous(inputs)))
+    expected = utils.to_reference(reference_op(*_contiguous(inputs)))
     _assert_close(actual, expected, torch.bfloat16, "non-contiguous output")
 
 
@@ -224,7 +272,7 @@ def test_forward_medium_shape_accepts_non_contiguous_inputs():
         for tensor in _make_inputs(64, 8, 4, 4096, torch.bfloat16, with_bias=True)
     )
     actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-    expected = _reference_copy(reference_op(*_contiguous(inputs)))
+    expected = utils.to_reference(reference_op(*_contiguous(inputs)))
     _assert_close(actual, expected, torch.bfloat16, "medium non-contiguous output")
 
 
@@ -272,7 +320,7 @@ def test_forward_ascend_kernel_paths_match_reference():
         torch.manual_seed(2026)
         inputs = _make_inputs(s, b, n, channels, dtype, with_bias)
         actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-        expected = _reference_copy(reference_op(*inputs))
+        expected = utils.to_reference(reference_op(*inputs))
         _assert_close(
             actual,
             expected,
@@ -294,7 +342,7 @@ def test_forward_ascend_launch_batches_match_reference():
             torch.manual_seed(2026)
             inputs = _make_inputs(s, b, n, channels, torch.bfloat16, with_bias)
             actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-            expected = _reference_copy(reference_op(*inputs))
+            expected = utils.to_reference(reference_op(*inputs))
             _assert_close(
                 actual,
                 expected,
@@ -316,7 +364,7 @@ def test_forward_ascend_edge_inputs_and_validation():
             _non_contiguous(t) for t in _make_inputs(s, b, n, channels, dtype, True)
         )
         actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-        expected = _reference_copy(reference_op(*_contiguous(inputs)))
+        expected = utils.to_reference(reference_op(*_contiguous(inputs)))
         _assert_close(
             actual, expected, dtype, f"non-contiguous ({s},{b},{n},{channels})"
         )
@@ -338,7 +386,7 @@ def test_forward_ascend_edge_inputs_and_validation():
         unaligned(t) for t in _make_inputs(2, 3, 4, 130, torch.bfloat16, True)
     )
     actual = flag_train.megatron.fused_h_post_bda_forward(*inputs)
-    expected = _reference_copy(reference_op(*inputs))
+    expected = utils.to_reference(reference_op(*inputs))
     _assert_close(actual, expected, torch.bfloat16, "unaligned output")
 
     # Validation must reject bad shapes.
