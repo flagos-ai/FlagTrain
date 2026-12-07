@@ -76,13 +76,16 @@ _REF_DTYPE = torch.float32
 # fit in one slice, so there is only the one path.
 _REFERENCE_SCORE_BUDGET = 1 << 26  # 67M entries, 268 MB of fp32
 
+# QK^T/(scale) and V reuse across the 4 bias combinations of one (shape, dtype).
+_REF_QK_CACHE = {}
+
 
 # ---------------------------------------------------------------------------
 # Reference implementation
 # ---------------------------------------------------------------------------
 
 
-def _reference(q, k, v, bias1=None, bias2=None):
+def _reference(q, k, v, bias1=None, bias2=None, qk_cache=None):
     """The contract, composed from plain torch.
 
     ``[B, N, L, H, D]`` in, ``out`` out, with the attention matrix laid out
@@ -134,11 +137,17 @@ def _reference(q, k, v, bias1=None, bias2=None):
         stop = min(start + step, queries.shape[0])
         chunk = slice(start, stop)
 
-        qh = queries[chunk].transpose(-2, -3)
-        kh = keys[chunk].transpose(-2, -3)
-        vh = values[chunk].transpose(-2, -3)
-
-        scores = qh @ kh.transpose(-1, -2) / (head_size**0.5)
+        if qk_cache is not None and start in qk_cache:
+            scores, vh = qk_cache[start]
+        else:
+            qh = queries[chunk].transpose(-2, -3)
+            kh = keys[chunk].transpose(-2, -3)
+            vh = values[chunk].transpose(-2, -3)
+            # Materialise K^T: the lazy transpose makes the CPU bmm pathologically
+            # slow at large head counts (e.g. the 32769-head case).
+            scores = qh @ kh.transpose(-1, -2).contiguous() / (head_size**0.5)
+            if qk_cache is not None:
+                qk_cache[start] = (scores, vh)
         if b1_rows is not None:
             scores = scores + b1_rows[chunk][:, None, None, :]
         if b2_rows is not None:
@@ -378,8 +387,16 @@ def test_forward_matches_reference(shape, dtype, biases):
     q, k, v, bias1, bias2 = _inputs(shape, dtype, bias1=biases[0], bias2=biases[1])
     out = flag_train.deepspeed.evoformer_attn(q, k, v, [bias1, bias2])
 
+    qk_cache = None
+    if utils.TO_CPU:
+        key = (tuple(shape), dtype)
+        qk_cache = _REF_QK_CACHE.get(key)
+        if qk_cache is None:
+            _REF_QK_CACHE.clear()
+            qk_cache = _REF_QK_CACHE[key] = {}
+
     rq, rk, rv, rb1, rb2 = _reference_operands(q, k, v, bias1, bias2)
-    ref_out = _reference(rq, rk, rv, rb1, rb2)
+    ref_out = _reference(rq, rk, rv, rb1, rb2, qk_cache=qk_cache)
 
     _assert_close("out", out, ref_out, dtype, _ATOL[dtype])
 
