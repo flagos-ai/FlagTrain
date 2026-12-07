@@ -16,6 +16,7 @@
 """Time grouped_linear using the same workload and reference as correctness."""
 
 import pytest
+import torch
 
 import flag_train
 from benchmark.base import GenericBenchmark
@@ -24,7 +25,7 @@ from tests.megatron.test_grouped_linear import (
     CASES,
     DTYPES,
     OP_NAME,
-    hygon_te_reference_unavailable,
+    GroupedLinear,
     make_inputs,
     make_reference_module,
     reference,
@@ -34,15 +35,16 @@ from tests.megatron.test_grouped_linear import (
 class OperatorBenchmark(GenericBenchmark):
     def set_dtypes(self, user_desired_dtypes):
         super().set_dtypes(user_desired_dtypes)
-        self.to_bench_dtypes = [
-            dtype
-            for dtype in self.to_bench_dtypes
-            if not hygon_te_reference_unavailable(dtype)
-        ]
-        if not self.to_bench_dtypes:
-            pytest.skip(
-                "Hygon TransformerEngine GroupedLinear requires the gfx936 hipBLASLt Tensile library"
-            )
+        if flag_train.vendor_name == "hygon" and GroupedLinear is not None:
+            self.to_bench_dtypes = [
+                dtype
+                for dtype in self.to_bench_dtypes
+                if dtype not in (torch.float16, torch.bfloat16)
+            ]
+            if not self.to_bench_dtypes:
+                pytest.skip(
+                    "Hygon TransformerEngine GroupedLinear requires the gfx936 hipBLASLt Tensile library"
+                )
 
     def get_latency(self, op, *args, _reference_candidate=False, **kwargs):
         if op is reference or _reference_candidate:
