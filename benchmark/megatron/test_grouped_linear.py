@@ -23,7 +23,6 @@ from benchmark.cases import BenchmarkCasePlan
 from tests.megatron.test_grouped_linear import (
     CASES,
     DTYPES,
-    HYGON_TE_SKIP_REASON,
     OP_NAME,
     hygon_te_reference_unavailable,
     make_inputs,
@@ -41,7 +40,9 @@ class OperatorBenchmark(GenericBenchmark):
             if not hygon_te_reference_unavailable(dtype)
         ]
         if not self.to_bench_dtypes:
-            pytest.skip(HYGON_TE_SKIP_REASON)
+            pytest.skip(
+                "Hygon TransformerEngine GroupedLinear requires the gfx936 hipBLASLt Tensile library"
+            )
 
     def get_latency(self, op, *args, _reference_candidate=False, **kwargs):
         if op is reference or _reference_candidate:

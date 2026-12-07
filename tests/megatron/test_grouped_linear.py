@@ -106,7 +106,6 @@ def reference(inp, m_splits, weights, biases=None, *, module=None):
 
 OP_NAME = "grouped_linear"
 DTYPES = (torch.float32, torch.bfloat16, torch.float16)
-HYGON_TE_SKIP_REASON = "Hygon TransformerEngine GroupedLinear requires the gfx936 hipBLASLt Tensile library"
 
 
 def hygon_te_reference_unavailable(dtype):
@@ -253,7 +252,9 @@ def _candidate(ref):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_grouped_linear(case, dtype):
     if not case.correctness_only and hygon_te_reference_unavailable(dtype):
-        pytest.skip(HYGON_TE_SKIP_REASON)
+        pytest.skip(
+            "Hygon TransformerEngine GroupedLinear requires the gfx936 hipBLASLt Tensile library"
+        )
     ref = _torch_reference if case.correctness_only else reference
     _compare(
         _observe(
