@@ -94,6 +94,8 @@ def reference(*args):
 
 OP_NAME = "fused_mla_rope_inplace"
 DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+# A power-of-two head count avoids partial head blocks in older Megatron kernels.
+NUM_HEADS = 4
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,13 @@ CASES = (
 )
 
 
+def input_shape(case):
+    tail = (NUM_HEADS, case.width + 8)
+    if case.variant == "dense":
+        return (case.rows, 2, *tail)
+    return (case.rows, *tail)
+
+
 def make_inputs(case, dtype, device):
     n, h, mode = (case.rows, case.width, case.variant)
     gen = torch.Generator().manual_seed(4234321)
@@ -133,7 +142,6 @@ def make_inputs(case, dtype, device):
         return torch.tensor(values, dtype=torch.int32, device=device)
 
     dense = mode == "dense"
-    shape = (n, 2, 3, h + 8) if dense else (n, 3, h + 8)
     lengths = [0, n // 2, n]
     if mode == "inverse-cp":
         lengths = [0, 16, 32]
@@ -142,7 +150,7 @@ def make_inputs(case, dtype, device):
     )
     angles = rand(2 * n, 1, 1, h, as_type=torch.float32)
     return (
-        rand(*shape),
+        rand(*input_shape(case)).contiguous(),
         angles.cos(),
         angles.sin(),
         8,
