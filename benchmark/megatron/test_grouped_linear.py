@@ -23,7 +23,9 @@ from benchmark.cases import BenchmarkCasePlan
 from tests.megatron.test_grouped_linear import (
     CASES,
     DTYPES,
+    HYGON_TE_SKIP_REASON,
     OP_NAME,
+    hygon_te_reference_unavailable,
     make_inputs,
     make_reference_module,
     reference,
@@ -31,6 +33,16 @@ from tests.megatron.test_grouped_linear import (
 
 
 class OperatorBenchmark(GenericBenchmark):
+    def set_dtypes(self, user_desired_dtypes):
+        super().set_dtypes(user_desired_dtypes)
+        self.to_bench_dtypes = [
+            dtype
+            for dtype in self.to_bench_dtypes
+            if not hygon_te_reference_unavailable(dtype)
+        ]
+        if not self.to_bench_dtypes:
+            pytest.skip(HYGON_TE_SKIP_REASON)
+
     def get_latency(self, op, *args, _reference_candidate=False, **kwargs):
         if op is reference or _reference_candidate:
             kwargs["module"] = make_reference_module(*args, **kwargs)
