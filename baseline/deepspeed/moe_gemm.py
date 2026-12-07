@@ -31,11 +31,13 @@ boundary in the stacked ``[experts * tokens, K]`` input.
 When DeepSpeed is unavailable, ``native()`` raises; the collector does not
 collect this operator's baseline and does not fall back to a torch composition.
 
-FlagTrain benchmarks the same shapes in
-``FlagTrain/benchmark/deepspeed/test_moe_gemm.py``. The shapes, expert row
-layout, activation variants and bias presence stay aligned; the weights and
-biases are 16-bit here instead of quantized. The shape key carries the
-activation and bias so variants of one deployment do not overwrite each other.
+Shapes cover one GPU of Mixtral 8x7B, DeepSeek-V3 and Qwen MoE deployments
+(TP=8), at decode and prefill batch sizes and with 1, 2 or 8 experts per GPU.
+The weights and biases are 16-bit here instead of quantized.
+
+Non-IDENTITY activations without a bias crash DeepSpeed's kernel (it reads
+the null bias pointer in ``moe_gemm_bias_act``); ``unsupported_reason``
+rejects that combination.
 """
 
 import torch
@@ -44,20 +46,24 @@ OP_NAME = "moe_gemm"
 DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = True  # the operator writes the preallocated `output`
 
-# benchmark/deepspeed/test_moe_gemm.py::_SHAPES
-# (experts, tokens_per_expert, K, N)
-_SHAPES = [
-    (1, 128, 2048, 2048),
-    (8, 16, 1024, 2048),
-    (64, 1, 1024, 1024),
-    (8, 128, 1024, 2048),
-    (128, 16, 1024, 1024),
-    (8, 16, 4096, 7168),
-]
-
 # DeepSpeed ActivationType ids: GELU/RELU/SILU/IDENTITY.
-_ACTIVATIONS = (0, 1, 2, 6)
-_BIAS = (False, True)
+_IDENTITY = 6
+
+# ((experts, tokens_per_expert, K, N), activation, has_bias); one GPU's share.
+_CASES = [
+    ((1, 1, 4096, 1792), _IDENTITY, False),
+    ((1, 1, 4096, 1792), 0, True),
+    ((1, 128, 4096, 1792), _IDENTITY, True),
+    ((1, 128, 4096, 1792), 2, True),
+    ((2, 256, 4096, 1792), _IDENTITY, True),
+    ((2, 256, 4096, 1792), 1, True),
+    ((1, 128, 7168, 512), _IDENTITY, False),
+    ((1, 128, 7168, 512), 2, True),
+    ((8, 64, 7168, 512), _IDENTITY, True),
+    ((8, 64, 7168, 512), 0, True),
+    ((2, 128, 4096, 384), _IDENTITY, True),
+    ((2, 128, 4096, 384), 1, True),
+]
 
 
 def native():
@@ -78,10 +84,23 @@ def native():
 def grid():
     return [
         {"shape": shape, "activation": activation, "has_bias": has_bias}
-        for shape in _SHAPES
-        for activation in _ACTIVATIONS
-        for has_bias in _BIAS
+        for shape, activation, has_bias in _CASES
     ]
+
+
+def unsupported_reason(binding, dtype):
+    """Reject non-IDENTITY activations without a bias.
+
+    DeepSpeed routes them to ``moe_gemm_bias_act``, which dereferences the
+    null bias pointer and raises CUDA_ERROR_ILLEGAL_ADDRESS.
+    """
+    if binding["activation"] != _IDENTITY and not binding["has_bias"]:
+        return (
+            "DeepSpeed's moe_gemm_bias_act requires a bias tensor for "
+            "non-IDENTITY activations; it dereferences a null bias pointer. "
+            "Use has_bias=True or activation=IDENTITY (6)."
+        )
+    return None
 
 
 def build_inputs(binding, dtype, device):
