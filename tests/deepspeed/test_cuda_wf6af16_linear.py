@@ -289,7 +289,7 @@ def _make_case(tokens, in_channels, out_channels, seed=0):
     return hidden, weights_2bit, weights_4bit, scales
 
 
-def _run_train(hidden, weights_2bit, weights_4bit, scales, split_k=None):
+def _run_train(hidden, weights_2bit, weights_4bit, scales):
     tokens, in_channels = hidden.shape
     out_channels = scales.shape[0]
     output = torch.empty(
@@ -304,7 +304,6 @@ def _run_train(hidden, weights_2bit, weights_4bit, scales, split_k=None):
         out_channels,
         tokens,
         in_channels,
-        split_k=split_k,
     )
 
 
@@ -314,11 +313,22 @@ def _run_train(hidden, weights_2bit, weights_4bit, scales, split_k=None):
 # multiple of 4 because the packing is defined in units of 4 codes.
 _SHAPES = [
     (1, 64, 64),
+    (2, 64, 64),  # the other decode boundary around split-K selection
     (3, 128, 48),
     (7, 260, 68),  # K % 16 != 0: byte-path fallback with a masked tail
     (16, 256, 256),
     (33, 512, 384),
+    (65, 512, 256),  # first token count past the decode split-K switch
     (100, 1024, 512),
+    # Token boundaries of the split-K map / wide-load gate: 192, 256, 512 and
+    # 768 are interior chunk edges, 769 is just past the map's ceiling.
+    (192, 512, 256),
+    (256, 512, 256),
+    (512, 512, 256),
+    (768, 512, 256),
+    (769, 512, 256),
+    (2048, 512, 256),  # prefill-scale token count
+    (4096, 512, 256),
     (1, 4096, 512),  # split-K 8 with word-wide loads over 8 loop iterations
     (800, 512, 256),  # beyond the split-K map's token range: single pass
 ]
@@ -340,39 +350,6 @@ def test_cuda_wf6af16_linear(shape):
         utils.to_reference(ref_out),
         torch.float16,
         reduce_dim=in_channels,
-    )
-
-
-@pytest.mark.cuda_wf6af16_linear
-@pytest.mark.parametrize("split_k", [1, 2, 4, 8])
-def test_cuda_wf6af16_linear_split_k(split_k):
-    """Split-K partials plus the reduction must agree with the single-pass run."""
-    hidden, weights_2bit, weights_4bit, scales = _make_case(7, 512, 256)
-
-    train_out = _run_train(hidden, weights_2bit, weights_4bit, scales, split_k=split_k)
-    ref_out = cuda_wf6af16_ref(hidden, weights_2bit, weights_4bit, scales)
-
-    utils.train_assert_close(
-        utils.to_reference(train_out),
-        utils.to_reference(ref_out),
-        torch.float16,
-        reduce_dim=512,
-    )
-
-
-@pytest.mark.cuda_wf6af16_linear
-def test_cuda_wf6af16_linear_split_k_misaligned_falls_back():
-    """An explicit split_k whose slices would start mid-byte falls back to 1."""
-    hidden, weights_2bit, weights_4bit, scales = _make_case(7, 512, 256)
-
-    train_out = _run_train(hidden, weights_2bit, weights_4bit, scales, split_k=3)
-    ref_out = cuda_wf6af16_ref(hidden, weights_2bit, weights_4bit, scales)
-
-    utils.train_assert_close(
-        utils.to_reference(train_out),
-        utils.to_reference(ref_out),
-        torch.float16,
-        reduce_dim=512,
     )
 
 

@@ -100,13 +100,12 @@ def cuda_wf6af16_linear(
     out_channels=None,
     tokens=None,
     in_channels=None,
-    split_k=None,
 ):
     """FP6-weight FP16-activation linear: ``output = hidden @ (W * scale)^T``.
 
     Same contract as the generic ``flag_train.deepspeed.cuda_wf6af16_linear``;
     only the tuning space and the (forced-off) wide loads differ -- see the
-    module docstring.
+    module docstring. The split-K factor is inferred internally.
     """
     logger.debug("TRAIN_ILUVATAR CUDA_WF6AF16_LINEAR")
 
@@ -131,16 +130,7 @@ def cuda_wf6af16_linear(
     for t in (output, hidden_states, weights_2bit, weights_4bit, scale):
         assert t.is_contiguous(), "cuda_wf6af16_linear requires contiguous tensors"
 
-    if split_k is None:
-        split_k = _pick_split_k(tokens, out_channels, in_channels)
-    elif in_channels % (split_k * 4) != 0:
-        # Each slice must start on a byte boundary (4 codes per byte).
-        logger.debug(
-            "cuda_wf6af16_linear: split_k=%d misaligns K=%d slices, using split_k=1",
-            split_k,
-            in_channels,
-        )
-        split_k = 1
+    split_k = _pick_split_k(tokens, out_channels, in_channels)
 
     def grid(meta):
         return (
