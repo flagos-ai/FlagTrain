@@ -45,7 +45,7 @@ def grid():
 
 def key_shape(binding):
     n, h = binding["rows"], binding["width"]
-    return [n, 2, 3, h + 8] if binding["variant"] == "dense" else [n, 3, h + 8]
+    return [n, 2, 4, h + 8] if binding["variant"] == "dense" else [n, 4, h + 8]
 
 
 def _backward(result, t, grad_output):
@@ -79,7 +79,7 @@ def build_inputs(binding, dtype, device):
         else torch.tensor([0, n // 2, n], dtype=torch.int32, device=device)
     )
     with torch.enable_grad():
-        t = rand(*key_shape(binding)).requires_grad_()
+        t = rand(*key_shape(binding)).contiguous().requires_grad_()
         result = _upstream()(
             t.clone(),
             angles.cos(),
@@ -89,7 +89,7 @@ def build_inputs(binding, dtype, device):
             cu_seqlens,
             remove_interleaving=not dense,
         )
-    return (result, t, rand(*key_shape(binding))), {}
+    return (result, t, rand(*key_shape(binding)).contiguous()), {}
 
 
 def _tensor(shape, dtype):

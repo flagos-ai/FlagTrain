@@ -243,6 +243,15 @@ def _candidate(ref):
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_grouped_linear(case, dtype):
+    if (
+        not case.correctness_only
+        and flag_train.vendor_name == "hygon"
+        and GroupedLinear is not None
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        pytest.skip(
+            "Hygon TransformerEngine GroupedLinear requires the gfx936 hipBLASLt Tensile library"
+        )
     ref = _torch_reference if case.correctness_only else reference
     _compare(
         _observe(

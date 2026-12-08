@@ -45,7 +45,7 @@ def grid():
 
 def key_shape(binding):
     n, h = binding["rows"], binding["width"]
-    return [n, 2, 3, h + 8] if binding["variant"] == "dense" else [n, 3, h + 8]
+    return [n, 2, 4, h + 8] if binding["variant"] == "dense" else [n, 4, h + 8]
 
 
 def native():
@@ -70,7 +70,7 @@ def build_inputs(binding, dtype, device):
         else torch.tensor([0, n // 2, n], dtype=torch.int32, device=device)
     )
     return (
-        rand(*key_shape(binding)),
+        rand(*key_shape(binding)).contiguous(),
         angles.cos(),
         angles.sin(),
         8,

@@ -32,6 +32,7 @@ from tests.megatron.test_fused_mla_rope_inplace import (
     DTYPES,
     OP_NAME,
     _torch_reference,
+    input_shape,
     make_inputs,
     reference,
 )
@@ -123,7 +124,7 @@ def _shapes(case):
     h = case.width
     mode = case.variant
     return {
-        "t": [n, 2, 3, h + 8] if mode == "dense" else [n, 3, h + 8],
+        "t": list(input_shape(case)),
         "cos": [2 * n, 1, 1, h],
         "sin": [2 * n, 1, 1, h],
         "cu_seqlens_q": None if mode == "dense" else [3],
