@@ -28,8 +28,9 @@ of that wrapper.
 When DeepSpeed is unavailable, ``native()`` raises; the collector does not
 collect this operator's baseline and does not fall back to a torch composition.
 
-The input construction mirrors the shapes, dtypes, weight values, scales, biases
-and row boundaries in
+The shapes match the 16-bit ``moe_gemm`` baseline (one GPU of Mixtral 8x7B,
+DeepSeek-V3 or Qwen MoE at TP=8). The input construction mirrors the weight
+values, scales, biases and row boundaries in
 ``FlagTrain/benchmark/deepspeed/test_mixed_moe_gemm.py``. Weights are prepared
 the way DeepSpeed expects:
 
@@ -48,10 +49,13 @@ not a numerical oracle; numerical correctness is covered by the torch
 composition in the FlagTrain benchmark. The baseline is still DeepSpeed's real
 kernel with real FLOPs and real weight bandwidth.
 
-The benchmark parameterizes ``num_bits`` (4/8) and ``activation`` (6=identity,
-2=silu); both go into the binding, and the shape key uses a semantic string so
-different quantization/activation configurations of the same (experts, tokens,
-K, N) do not overwrite each other.
+Both bit widths, all four epilogues and both bias states are covered across
+the shape set; the shape key keeps different variants from overwriting each
+other.
+
+Non-IDENTITY activations without a bias crash DeepSpeed's kernel (it reads
+the null bias pointer in ``moe_gemm_bias_act``); ``unsupported_reason``
+rejects that combination.
 """
 
 import math
@@ -62,15 +66,25 @@ OP_NAME = "mixed_moe_gemm"
 DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = True  # the operator writes the preallocated `output`
 
-# benchmark/deepspeed/test_mixed_moe_gemm.py::_SHAPES
-_SHAPES = [
-    (1, 128, 2048, 2048),
-    (8, 16, 1024, 2048),
-    (64, 1, 1024, 1024),
-    (8, 128, 1024, 2048),
-]
+# DeepSpeed ActivationType ids: GELU/RELU/SILU/IDENTITY.
+_IDENTITY = 6
 _NUM_BITS = (4, 8)
-_ACTIVATIONS = (6, 2)  # ids: identity, silu
+
+# ((experts, tokens_per_expert, K, N), activation, has_bias); one GPU's share.
+_CASES = [
+    ((1, 1, 4096, 1792), _IDENTITY, False),
+    ((1, 1, 4096, 1792), 0, True),
+    ((1, 128, 4096, 1792), _IDENTITY, True),
+    ((1, 128, 4096, 1792), 2, True),
+    ((2, 256, 4096, 1792), _IDENTITY, True),
+    ((2, 256, 4096, 1792), 1, True),
+    ((1, 128, 7168, 512), _IDENTITY, False),
+    ((1, 128, 7168, 512), 2, True),
+    ((8, 64, 7168, 512), _IDENTITY, True),
+    ((8, 64, 7168, 512), 0, True),
+    ((2, 128, 4096, 384), _IDENTITY, True),
+    ((2, 128, 4096, 384), 1, True),
+]
 
 
 def native():
@@ -90,10 +104,14 @@ def native():
 
 def grid():
     return [
-        {"shape": shape, "num_bits": bits, "activation": activation}
-        for shape in _SHAPES
+        {
+            "shape": shape,
+            "num_bits": bits,
+            "activation": activation,
+            "has_bias": has_bias,
+        }
+        for shape, activation, has_bias in _CASES
         for bits in _NUM_BITS
-        for activation in _ACTIVATIONS
     ]
 
 
@@ -122,7 +140,24 @@ def _weight_buffer(signed, num_bits):
     size = experts * k * n // 2
     buffer = torch.zeros(size + 128, dtype=torch.uint8, device=signed.device)
     buffer[:size] = packed.reshape(-1)
-    return torch.as_strided(buffer, (experts, k, n), (0, 0, 1))
+    # return torch.as_strided(buffer, (experts, k, n), (0, 0, 1))
+    weight_3d = buffer[:size].view(-1, 1).repeat(1, 2).reshape(experts, k, n)
+    return weight_3d.contiguous()
+
+
+def unsupported_reason(binding, dtype):
+    """Reject non-IDENTITY activations without a bias.
+
+    DeepSpeed routes them to ``moe_gemm_bias_act``, which dereferences the
+    null bias pointer and raises CUDA_ERROR_ILLEGAL_ADDRESS.
+    """
+    if binding["activation"] != _IDENTITY and not binding["has_bias"]:
+        return (
+            "DeepSpeed's moe_gemm_bias_act requires a bias tensor for "
+            "non-IDENTITY activations; it dereferences a null bias pointer. "
+            "Use has_bias=True or activation=IDENTITY (6)."
+        )
+    return None
 
 
 def build_inputs(binding, dtype, device):
@@ -138,7 +173,11 @@ def build_inputs(binding, dtype, device):
     scales = (torch.rand((experts, n), device=device) / (limit * math.sqrt(k))).to(
         dtype
     )
-    biases = torch.randn((experts, n), dtype=dtype, device=device)
+    biases = (
+        torch.randn((experts, n), dtype=dtype, device=device)
+        if binding["has_bias"]
+        else None
+    )
     rows = torch.arange(1, experts + 1, dtype=torch.int64, device=device) * tokens
     x = torch.randn((experts * tokens, k), dtype=dtype, device=device)
     output = torch.empty((experts * tokens, n), dtype=dtype, device=device)
@@ -150,30 +189,34 @@ def key_shape(binding):
     experts, tokens, k, n = binding["shape"]
     return (
         f"{experts}x{tokens}x{k}x{n}"
-        f"_bits{binding['num_bits']}_act{binding['activation']}"
+        f"_bits{binding['num_bits']}"
+        f"_act{binding['activation']}_bias{int(binding['has_bias'])}"
     )
 
 
 def config(binding, dtype):
     experts, tokens, k, n = binding["shape"]
     bits = binding["num_bits"]
-    return {
-        "inputs": {
-            "output": {"shape": [experts * tokens, n], "dtype": str(dtype)},
-            "x": {"shape": [experts * tokens, k], "dtype": str(dtype)},
-            # 4 bit: the binding needs an [E, K, N] view over the same
-            # E*K*N/2 packed bytes; report the logical packed tensor the
-            # benchmark builds.
-            "weights": {
-                "shape": [experts, k, n if bits == 8 else (n + 1) // 2],
-                "dtype": "torch.uint8" if bits == 4 else "torch.int8",
-            },
-            "scales": {"shape": [experts, n], "dtype": str(dtype)},
-            "biases": {"shape": [experts, n], "dtype": str(dtype)},
-            "rows": {"shape": [experts], "dtype": "torch.int64"},
-            "num_bits": {"scalar": bits},
-            "activation": {"scalar": binding["activation"]},
+    inputs = {
+        "output": {"shape": [experts * tokens, n], "dtype": str(dtype)},
+        "x": {"shape": [experts * tokens, k], "dtype": str(dtype)},
+        # 4 bit: the binding needs an [E, K, N] view over the same
+        # E*K*N/2 packed bytes; report the logical packed tensor the
+        # benchmark builds.
+        "weights": {
+            # "shape": [experts, k, n if bits == 8 else (n + 1) // 2],
+            "shape": [experts, k, n],
+            "dtype": "torch.uint8",
         },
+        "scales": {"shape": [experts, n], "dtype": str(dtype)},
+        "rows": {"shape": [experts], "dtype": "torch.int64"},
+        "num_bits": {"scalar": bits},
+        "activation": {"scalar": binding["activation"]},
+    }
+    if binding["has_bias"]:
+        inputs["biases"] = {"shape": [experts, n], "dtype": str(dtype)}
+    return {
+        "inputs": inputs,
         "dims": {
             "experts": experts,
             "tokens_per_expert": tokens,

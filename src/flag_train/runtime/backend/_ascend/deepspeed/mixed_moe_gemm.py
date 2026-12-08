@@ -83,8 +83,12 @@ def mixed_moe_gemm_ascend_kernel(
                 other=0,
             ).to(tl.int32)
             if NUM_BITS == 4:
+                # Nibbles are offset binary (q + 8), as in DeepSpeed.
                 nibbles = (packed >> ((cols[None, :] % 2) * 4)) & 15
-                packed = (nibbles ^ 8) - 8
+                packed = nibbles - 8
+            else:
+                # Bytes are offset binary (q + 128), as in DeepSpeed.
+                packed -= 128
             weights = (packed.to(tl.float32) * scales[None, :]).to(inputs.dtype)
             al.compile_hint(inputs, "dot_pad_only_k")
             al.compile_hint(weights, "dot_pad_only_k")
@@ -116,12 +120,17 @@ def mixed_moe_gemm(
     hidden_states,
     weights,
     scales,
-    biases,
     total_rows_before_expert,
+    biases=None,
+    *,
     num_bits,
     activation=6,
 ):
-    """Use Ascend Cube tiles with dense device buffers for strided views."""
+    """Use Ascend Cube tiles with dense device buffers for strided views.
+
+    The parameters follow DeepSpeed's ``MixedMoEGEMM.__call__``; ``num_bits`` and
+    ``activation`` are the class configuration and are keyword-only here.
+    """
     # Import lazily because vendor operators are discovered while the public
     # DeepSpeed package is still being initialized.
     logger.debug("TRAIN_ASCEND MIXED_MOE_GEMM")
