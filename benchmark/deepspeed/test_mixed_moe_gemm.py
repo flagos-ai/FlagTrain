@@ -20,6 +20,10 @@ is a correct implementation, not a competitor, so it is not timed;
 ``torch_op`` is ``None`` and ``--base-data`` is the only comparison. The same
 composition is still used as an untimed correctness check in the input
 builder.
+
+``test_mixed_moe_gemm_perf`` mirrors the baseline's model-level cases: every
+shape runs with the epilogue and bias state the baseline pairs it with, and
+both bit widths are swept.
 """
 
 import math
@@ -35,11 +39,44 @@ from flag_train.runtime import torch_device_fn
 
 from .. import base
 
-_SHAPES = [
-    (1, 128, 2048, 2048),
-    (8, 16, 1024, 2048),
-    (64, 1, 1024, 1024),
-    (8, 128, 1024, 2048),
+# Must match baseline/deepspeed/mixed_moe_gemm.py::_CASES. Each shape is
+# paired with its own epilogue and bias state: one GPU's share of Mixtral
+# 8x7B, DeepSeek-V3 and Qwen MoE deployments.
+_IDENTITY = 6
+_CASES = [
+    ((1, 1, 4096, 1792), _IDENTITY, False),
+    ((1, 1, 4096, 1792), 0, True),
+    ((1, 128, 4096, 1792), _IDENTITY, True),
+    ((1, 128, 4096, 1792), 2, True),
+    ((2, 256, 4096, 1792), _IDENTITY, True),
+    ((2, 256, 4096, 1792), 1, True),
+    ((1, 128, 7168, 512), _IDENTITY, False),
+    ((1, 128, 7168, 512), 2, True),
+    ((8, 64, 7168, 512), _IDENTITY, True),
+    ((8, 64, 7168, 512), 0, True),
+    ((2, 128, 4096, 384), _IDENTITY, True),
+    ((2, 128, 4096, 384), 1, True),
+]
+
+_SHAPES = list(dict.fromkeys(shape for shape, _, _ in _CASES))
+
+# All four epilogues the runner instantiates.
+_ACTIVATIONS = [0, 1, 2, 6]
+_ACT_IDS = ["gelu", "relu", "silu", "identity"]
+
+# (activation, has_bias) -> the shapes the baseline pairs with that scenario.
+_SCENARIO_SHAPES = {}
+for _shape, _activation, _has_bias in _CASES:
+    _SCENARIO_SHAPES.setdefault((_activation, _has_bias), []).append(_shape)
+
+_ACT_IDS_BY_VALUE = dict(zip(_ACTIVATIONS, _ACT_IDS))
+_SCENARIO_PARAMS = [
+    pytest.param(
+        (activation, has_bias),
+        shapes,
+        id=f"{_ACT_IDS_BY_VALUE[activation]}-{'bias' if has_bias else 'no_bias'}",
+    )
+    for (activation, has_bias), shapes in _SCENARIO_SHAPES.items()
 ]
 
 
@@ -47,8 +84,13 @@ class MixedMoEGEMMBenchmark(base.GenericBenchmark):
     DEFAULT_SHAPES = _SHAPES
     DEFAULT_SHAPE_DESC = "experts, tokens_per_expert, K, N"
 
+    def __init__(self, *args, shapes=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._selected_shapes = shapes
+
     def set_shapes(self, shape_file=None):
-        self.shapes = list(_SHAPES)
+        shapes = self._selected_shapes
+        self.shapes = list(_SHAPES if shapes is None else shapes)
 
     def set_more_shapes(self):
         return []
@@ -67,72 +109,32 @@ _DEEPSPEED_UNAVAILABLE_MSG = (
 )
 
 
-def _deepspeed_weight_buffer(weights, num_bits, n):
-    """Convert the benchmark's weights to the layout DeepSpeed's binding takes.
+def _pack_weights(signed, num_bits):
+    """Signed q -> DeepSpeed's unsigned offset-binary bytes (uint8)."""
+    if num_bits == 8:
+        return (signed.to(torch.int16) + 128).to(torch.uint8)
+    nibbles = (signed.to(torch.int16) + 8).to(torch.uint8)
+    return (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).to(torch.uint8)
 
-    ``weights`` is what the FlagTrain operator reads: int8 ``[E, K, N]`` for
-    8-bit, packed uint8 ``[E, K, N/2]`` for 4-bit. DeepSpeed's CUTLASS binding
-    takes unsigned offset-binary data: ``(q + 128)`` per byte for 8-bit, and
-    ``(q + 8)`` nibbles packed over an ``E*K*N/2``-byte buffer exposed through
-    an ``[E, K, N]`` ``as_strided`` view. The binding validates ``size(2)``
-    but addresses the packed bytes by pointer, so the view has zero strides
-    along E and K.
 
-    This is a timing baseline, not a numerical oracle: DeepSpeed's weight byte
-    order is a CUTLASS-internal interleave it exposes no preprocessing for, so
-    the kernel reads the right footprint but the values are not compared.
+def _logical_weight(weights, num_bits, n):
+    """Expose the packed weight through the logical ``[E, K, N]`` view.
+
+    Both DeepSpeed's binding and this port take 4-bit weights through that
+    shape and address the ``E*K*N/2`` bytes by pointer; 8-bit weights already
+    have it. The trailing slack absorbs any over-read from the kernel's
+    internal tiling. The packed bytes stay offset-binary either way.
     """
     if num_bits == 8:
-        return (weights.to(torch.int16) + 128).to(torch.uint8)
+        return weights
 
     if n % 2:
         raise RuntimeError(f"mixed_moe_gemm 4-bit weights need an even N, got N={n}")
-    unsigned = weights.to(torch.int16)
-    low = unsigned & 15
-    high = (unsigned >> 4) & 15
-    values = torch.stack((low, high), dim=-1).flatten(-2)[..., :n]
-    signed = torch.where(values >= 8, values - 16, values)
-    nibbles = (signed + 8).to(torch.uint8)
-    experts, k, _ = signed.shape
-    packed = nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)
-    size = experts * k * n // 2
+    packed = weights.reshape(-1)
+    size = packed.numel()
     buffer = torch.zeros(size + 128, dtype=torch.uint8, device=weights.device)
-    buffer[:size] = packed.reshape(-1)
-    return torch.as_strided(buffer, (experts, k, n), (0, 0, 1))
-
-
-class _DeepSpeedBaseline:
-    """DeepSpeed's binding, with the benchmark's weights converted once per input.
-
-    ``base`` hands the same argument tuple to both ops, so the conversion has
-    to happen here. It is cached per input tensor: the harness reuses one
-    input for every timed iteration and the first call is warmup, so the
-    conversion never lands inside the measured window.
-    """
-
-    def __init__(self, op):
-        self._op = op
-        self._source = None
-        self._num_bits = None
-        self._converted = None
-
-    def __call__(self, output, x, weights, scales, biases, rows, num_bits, activation):
-        if weights is not self._source or num_bits != self._num_bits:
-            self._source = weights
-            self._num_bits = num_bits
-            self._converted = _deepspeed_weight_buffer(
-                weights, num_bits, scales.shape[1]
-            )
-        return self._op(
-            output,
-            x,
-            self._converted,
-            scales,
-            biases,
-            rows,
-            num_bits,
-            activation,
-        )
+    buffer[:size] = packed
+    return torch.as_strided(buffer, (*weights.shape[:-1], n), (0, 0, 1))
 
 
 def _probe_deepspeed_mixed_moe_gemm(op):
@@ -150,14 +152,8 @@ def _probe_deepspeed_mixed_moe_gemm(op):
         signed = torch.randint(
             -limit, limit, (experts, k, n), dtype=torch.int8, device=device
         )
-        if num_bits == 8:
-            flag_weights = signed
-        else:
-            values = signed.to(torch.int16)
-            flag_weights = (
-                (values[..., 0::2] & 15) | ((values[..., 1::2] & 15) << 4)
-            ).to(torch.uint8)
-        weight = _deepspeed_weight_buffer(flag_weights, num_bits, n)
+        flag_weights = _pack_weights(signed, num_bits)
+        weight = _logical_weight(flag_weights, num_bits, n)
         op(output, x, weight, scales, biases, rows, num_bits, 6)
 
     torch_device_fn.synchronize()
@@ -193,7 +189,7 @@ _WHY = (
 
 if _DEEPSPEED_ORACLE is not None:
     _BASELINE = "deepspeed mixed_moe_gemm"
-    torch_op = _DeepSpeedBaseline(_DEEPSPEED_ORACLE)
+    torch_op = _DEEPSPEED_ORACLE
 else:
     _BASELINE = "none (no on-machine baseline; --base-data is the only comparison)"
     if flag_train.vendor_name in _DEEPSPEED_BASELINE_VENDORS:
@@ -213,20 +209,30 @@ def _reference(output, x, weights, scales, biases, rows, num_bits, activation):
     """
     experts, n = scales.shape
     if num_bits == 4:
+        # ``weights`` is the logical [E, K, N] view; recover the packed
+        # [E, K, N/2] bytes behind it for the nibble decoder.
+        packed_n = n // 2
+        k = x.shape[1]
+        weights = torch.as_strided(
+            weights,
+            (*weights.shape[:-1], packed_n),
+            (k * packed_n, packed_n, 1),
+        )
         unsigned = weights.to(torch.int16)
         low = unsigned & 15
         high = (unsigned >> 4) & 15
         values = torch.stack((low, high), dim=-1).flatten(-2)[..., :n]
-        signed = torch.where(values >= 8, values - 16, values)
+        signed = values - 8
     else:
-        signed = weights
+        signed = weights.to(torch.int16) - 128
     dequantized = (signed.float() * scales.float()[:, None, :]).to(x.dtype)
     tokens_per_expert = x.shape[0] // experts
     for expert in range(experts):
         start = expert * tokens_per_expert
         end = start + tokens_per_expert
         result = torch.matmul(x[start:end], dequantized[expert]).float()
-        result = result + biases[expert].float()
+        if biases is not None:
+            result = result + biases[expert].float()
         if activation == 0:
             result = F.gelu(result)
         elif activation == 1:
@@ -237,30 +243,38 @@ def _reference(output, x, weights, scales, biases, rows, num_bits, activation):
     return output
 
 
-def input_fn(shape, dtype, device, num_bits, activation):
+def _train_op(output, x, weights, scales, biases, rows, num_bits, activation):
+    """FlagTrain's order; the benchmark args stay in DeepSpeed's binding order."""
+    return flag_train.deepspeed.mixed_moe_gemm(
+        output,
+        x,
+        weights,
+        scales,
+        rows,
+        biases,
+        num_bits=num_bits,
+        activation=activation,
+    )
+
+
+def input_fn(shape, dtype, device, num_bits, activation, has_bias=True):
     torch.manual_seed(0)
     experts, tokens, k, n = shape
     limit = 2 ** (num_bits - 1)
     signed = torch.randint(
         -limit, limit, (experts, k, n), dtype=torch.int8, device=device
     )
-    if num_bits == 4:
-        values = signed.to(torch.int16)
-        weights = ((values[..., 0::2] & 15) | ((values[..., 1::2] & 15) << 4)).to(
-            torch.uint8
-        )
-    else:
-        weights = signed
+    weights = _logical_weight(_pack_weights(signed, num_bits), num_bits, n)
     scales = (torch.rand((experts, n), device=device) / (limit * math.sqrt(k))).to(
         dtype
     )
-    biases = torch.randn((experts, n), dtype=dtype, device=device)
+    biases = torch.randn((experts, n), dtype=dtype, device=device) if has_bias else None
     rows = torch.arange(1, experts + 1, dtype=torch.int64, device=device) * tokens
     x = torch.randn((experts * tokens, k), dtype=dtype, device=device)
     output = torch.empty((experts * tokens, n), dtype=dtype, device=device)
     args = (output, x, weights, scales, biases, rows, num_bits, activation)
     expected = _reference(*args).clone()
-    flag_train.deepspeed.mixed_moe_gemm(*args)
+    _train_op(*args)
     tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
     torch.testing.assert_close(output, expected, rtol=tolerance, atol=tolerance)
     yield args
@@ -273,17 +287,21 @@ def input_fn(shape, dtype, device, num_bits, activation):
     reason="Unsupported accelerator",
 )
 @pytest.mark.parametrize("num_bits", [4, 8])
-@pytest.mark.parametrize("activation", [6, 2], ids=["identity", "silu"])
-def test_mixed_moe_gemm_perf(num_bits, activation):
+@pytest.mark.parametrize("scenario, shapes", _SCENARIO_PARAMS)
+def test_mixed_moe_gemm_perf(num_bits, scenario, shapes):
+    activation, has_bias = scenario
+
     def make_inputs(shape, dtype, device):
-        yield from input_fn(shape, dtype, device, num_bits, activation)
+        yield from input_fn(shape, dtype, device, num_bits, activation, has_bias)
 
     print(f"\nBaseline: {_BASELINE}")
+    print(f"Scenario: activation={activation}, has_bias={has_bias}")
     bench = MixedMoEGEMMBenchmark(
         input_fn=make_inputs,
         op_name="mixed_moe_gemm",
         torch_op=torch_op,
         dtypes=[torch.float16, torch.bfloat16],
+        shapes=shapes,
     )
-    bench.set_train(flag_train.deepspeed.mixed_moe_gemm)
+    bench.set_train(_train_op)
     bench.run()
