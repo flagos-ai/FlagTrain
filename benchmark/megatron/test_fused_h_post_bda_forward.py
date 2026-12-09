@@ -19,6 +19,8 @@ only comparison. Ascend always uses the NVIDIA record without probing Megatron.
 No PyTorch composition is timed as a benchmark baseline.
 """
 
+import importlib
+
 import pytest
 import torch
 
@@ -100,6 +102,60 @@ _BASELINE = (
     if baseline_op is not None
     else "NVIDIA base-data only (no local baseline)"
 )
+
+
+# Both the operator and the Megatron reference autotune BLOCK_C/BLOCK_S/num_warps
+# for every (C, N, dtype) key; the full 48-config grid spends most of a cold run
+# compiling the same kernel dozens of times. The benchmark only needs a launch
+# configuration, so both sides are bounded to the same representative subset the
+# correctness tests use (tests/megatron/test_fused_h_post_bda_forward.py). It
+# spans every BLOCK_C/BLOCK_S size and keeps BLOCK_C=256/512, num_warps=2
+# configs that the NVIDIA REUSE_INPUT prune accepts.
+_AUTOTUNE_CONFIG_SUBSET = {
+    (64, 1, 4),
+    (128, 2, 8),
+    (256, 1, 2),
+    (256, 4, 4),
+    (256, 8, 8),
+    (512, 1, 2),
+}
+
+
+def _autotune_tuners():
+    tuners = []
+    module = importlib.import_module(
+        flag_train.megatron.fused_h_post_bda_forward.__module__
+    )
+    tuners += [module._triton_hpb_fwd_kernel.fn]
+    try:
+        reference = importlib.import_module("megatron.core.fusions.fused_mhc_kernels")
+        tuners += [reference._triton_hpb_fwd_kernel]
+    except Exception:
+        pass
+    return tuners
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _bounded_autotune_space():
+    tuners = _autotune_tuners()
+    original = [tuner.configs for tuner in tuners]
+    for tuner in tuners:
+        tuner.configs = [
+            config
+            for config in tuner.configs
+            if (
+                config.kwargs["BLOCK_C"],
+                config.kwargs["BLOCK_S"],
+                config.num_warps,
+            )
+            in _AUTOTUNE_CONFIG_SUBSET
+        ]
+        assert tuner.configs, "autotune subset matched no configs"
+    try:
+        yield
+    finally:
+        for tuner, configs in zip(tuners, original):
+            tuner.configs = configs
 
 
 class FusedHPostBDAForwardBenchmark(base.GenericBenchmark):
