@@ -15,4 +15,9 @@
 
 ``mixed_gemm`` is specialised here: this backend lowers bf16 through ``i16``, which the
 generic kernel's integer-to-bf16 conversion does not survive.
+
+``fp8_gemm_triton`` is specialised here because the generic rank-one scale
+broadcast does not compile on this Triton backend: small row counts keep a
+fused kernel that expands the scale rows in registers, while larger ones decode
+the weight in a Triton pass and run a tiled Triton GEMM over it.
 """

@@ -316,6 +316,83 @@ def _fill_kernel(
     tl.store(OUT + offs, _rnd(v, DT), mask=mask)
 
 
+@triton.jit
+def _small_backward_kernel(
+    DO,
+    A,
+    W,
+    DA,
+    DW,
+    DB,
+    M: tl.constexpr,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    INPUT_TILES: tl.constexpr,
+    WEIGHT_TILES: tl.constexpr,
+    REDUCE_M: tl.constexpr,
+    REDUCE_E: tl.constexpr,
+    ROUTER_DT: tl.constexpr,
+    INPUT_DT: tl.constexpr,
+    WEIGHT_DT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    if tile < INPUT_TILES:
+        input_off = tile * BLOCK + lane
+        input_row, input_col = input_off // K, input_off % K
+        experts = tl.arange(0, REDUCE_E)
+        expert_valid = experts[None, :] < E
+        input_samples = tl.load(
+            DO + input_row[:, None] * E + experts[None, :],
+            (input_row[:, None] < M) & expert_valid,
+            0,
+        )
+        weight = tl.load(W + experts[None, :] * K + input_col[:, None], expert_valid, 0)
+        input_grad = tl.sum(
+            input_samples.to(tl.float32) * _rnd32(weight.to(tl.float32), ROUTER_DT),
+            axis=1,
+        )
+        tl.store(
+            DA + input_off,
+            _rnd(_rnd32(input_grad, ROUTER_DT), INPUT_DT),
+            input_off < M * K,
+        )
+    elif tile < INPUT_TILES + WEIGHT_TILES:
+        weight_off = (tile - INPUT_TILES) * BLOCK + lane
+        weight_expert, weight_col = weight_off // K, weight_off % K
+        rows = tl.arange(0, REDUCE_M)
+        row_valid = rows[None, :] < M
+        weight_samples = tl.load(
+            DO + rows[None, :] * E + weight_expert[:, None],
+            (weight_expert[:, None] < E) & row_valid,
+            0,
+        )
+        inp = tl.load(A + rows[None, :] * K + weight_col[:, None], row_valid, 0)
+        weight_grad = tl.sum(
+            weight_samples.to(tl.float32) * _rnd32(inp.to(tl.float32), ROUTER_DT),
+            axis=1,
+        )
+        tl.store(
+            DW + weight_off,
+            _rnd(_rnd32(weight_grad, ROUTER_DT), WEIGHT_DT),
+            weight_off < E * K,
+        )
+    else:
+        bias_expert = (tile - INPUT_TILES - WEIGHT_TILES) * BLOCK + lane
+        bias_rows = tl.arange(0, REDUCE_M)
+        valid = (bias_expert[:, None] < E) & (bias_rows[None, :] < M)
+        bias_samples = tl.load(
+            DO + bias_rows[None, :] * E + bias_expert[:, None], valid, 0
+        )
+        bias_grad = tl.sum(bias_samples.to(tl.float32), axis=1)
+        tl.store(
+            DB + bias_expert,
+            _rnd32(_rnd32(bias_grad, ROUTER_DT), WEIGHT_DT),
+            bias_expert < E,
+        )
+
+
 # backward wrt input:  DA[M,K] = DO[M,E] @ W[E,K]
 @triton.jit
 def _dag_kernel(
@@ -1101,6 +1178,35 @@ class _RouterGatingLinear(torch.autograd.Function):
                 dbias = torch.empty((E,), dtype=torch.float32, device=inp.device)
             else:
                 dbias = torch.zeros((E,), dtype=torch.float32, device=inp.device)
+
+        if 0 < M <= 64 and 0 < E <= 32 and 0 < K <= 128:
+            # Short reductions fit in one program. Group independent gradient
+            # tiles into one launch to reduce dispatch overhead.
+            block = 16
+            input_tiles = triton.cdiv(M * K, block) if needs[0] else 0
+            weight_tiles = triton.cdiv(E * K, block) if needs[1] else 0
+            bias_tiles = triton.cdiv(E, block) if needs[2] else 0
+            _small_backward_kernel[(input_tiles + weight_tiles + bias_tiles,)](
+                dout,
+                inp,
+                weight,
+                din if needs[0] else dout,
+                dweight if needs[1] else dout,
+                dbias if needs[2] else dout,
+                M,
+                E,
+                K,
+                input_tiles,
+                weight_tiles,
+                triton.next_power_of_2(M),
+                triton.next_power_of_2(E),
+                dt,
+                in_dt,
+                w_dt,
+                block,
+                num_warps=4,
+            )
+            return din, dweight, dbias, None
 
         if M > 0 and E > 0 and K > 0:
             if needs[0]:
