@@ -81,7 +81,6 @@ def key_shape(binding):
 
 def config(binding, dtype):
     return {
-        "stage": "backward",
         "inputs": {
             "input_logits": {"shape": list(binding["shape"]), "dtype": str(dtype)},
             "num_iterations": {"scalar": binding["num_iterations"]},
