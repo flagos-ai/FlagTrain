@@ -47,7 +47,6 @@ def _backward(result, logits, grad_output):
 
 
 def native():
-    _upstream()
     return _backward
 
 
