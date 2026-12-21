@@ -311,7 +311,9 @@ def test_grouped_linear_switch_split_dtype(first_dtype, second_dtype, host_split
 
 
 def backward_reference(inp, m_splits, weights, biases=None):
-    if GroupedLinear is None or 0 in m_splits:
+    # The BW1000 TE build cannot load the gfx936 hipBLASLt library, even for
+    # FP32 gradients. Exercise all dtypes against the existing Torch oracle.
+    if GroupedLinear is None or 0 in m_splits or flag_train.vendor_name == "hygon":
         # TF32 applies to both operands of dgrad and wgrad, not the bias reduction.
         if inp.dtype == torch.float32:
             inp = _tf32_rne(inp) + (inp - inp.detach())
@@ -338,15 +340,6 @@ def backward_reference(inp, m_splits, weights, biases=None):
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_grouped_linear_backward(case, dtype):
-    if (
-        not case.correctness_only
-        and flag_train.vendor_name == "hygon"
-        and GroupedLinear is not None
-        and dtype in (torch.float16, torch.bfloat16)
-    ):
-        pytest.skip(
-            "Hygon TransformerEngine GroupedLinear requires the gfx936 hipBLASLt Tensile library"
-        )
     args = make_inputs(case, dtype, flag_train.device)
     check_backward(
         OP_NAME,

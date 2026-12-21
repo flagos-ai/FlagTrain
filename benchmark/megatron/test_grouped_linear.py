@@ -39,7 +39,11 @@ from tests.megatron.test_grouped_linear import (
 class OperatorBenchmark(GenericBenchmark):
     def set_dtypes(self, user_desired_dtypes):
         super().set_dtypes(user_desired_dtypes)
-        if flag_train.vendor_name == "hygon" and GroupedLinear is not None:
+        if (
+            not self.is_backward
+            and flag_train.vendor_name == "hygon"
+            and GroupedLinear is not None
+        ):
             self.to_bench_dtypes = [
                 dtype
                 for dtype in self.to_bench_dtypes
