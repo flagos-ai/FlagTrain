@@ -24,6 +24,7 @@ import torch
 import flag_train
 from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_equal
+from tests.megatron._backward import check_backward
 
 
 def _torch_reference(inp, split_sizes, sorted_idxs, probs):
@@ -245,4 +246,19 @@ def test_moe_chunk_sort_zero_hidden_width():
     )
     _compare(
         _observe(_candidate(_torch_reference), args), _observe(_torch_reference, args)
+    )
+
+
+@pytest.mark.moe_chunk_sort_backward
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_moe_chunk_sort_backward(case, dtype):
+    args = make_inputs(case, dtype, flag_train.device)
+    check_backward(
+        OP_NAME,
+        flag_train.megatron.moe_chunk_sort,
+        _torch_reference if case.correctness_only else reference,
+        args,
+        inputs=(0, 3),
+        outputs=(0, 1) if args[3] is not None else (0,),
     )
