@@ -25,6 +25,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
+from flag_train.megatron.grouped_linear import _GroupedLinear
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["grouped_linear"]
@@ -159,6 +161,7 @@ def _blocks(n_rows, N, K):
     return bm, bn, bk, warps
 
 
+@with_backward(_GroupedLinear, 0, 2, 3)
 def grouped_linear(inp, m_splits, weights, biases=None):
     with torch_device_fn.device(inp.device):
         return _run_contiguous(

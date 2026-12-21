@@ -29,6 +29,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
+from flag_train.megatron.fused_topk_with_score_function import _RouterTopK
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["fused_topk_with_score_function"]
@@ -286,6 +288,7 @@ def _build_plan(num_experts, groups):
     return block_t, block_e, _next_pow2(max(groups, 1)), (num_experts + 7) // 8
 
 
+@with_backward(_RouterTopK, 0)
 def fused_topk_with_score_function(
     logits,
     topk,

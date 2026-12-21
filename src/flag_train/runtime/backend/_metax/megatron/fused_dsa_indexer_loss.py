@@ -61,6 +61,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
+from flag_train.megatron.fused_dsa_indexer_loss import _IndexerLoss
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["fused_dsa_indexer_loss"]
@@ -1087,6 +1089,7 @@ def _scalar_arg(x):
     return float(x), None, False
 
 
+@with_backward(_IndexerLoss, 0, 1, 2)
 def fused_dsa_indexer_loss(
     q,
     weights,

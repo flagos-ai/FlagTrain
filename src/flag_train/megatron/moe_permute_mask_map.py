@@ -34,6 +34,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["moe_permute_mask_map"]
@@ -160,6 +161,70 @@ def _moe_permute_fused(
                 )
 
 
+@triton.jit
+def _permute_backward(
+    dout,
+    dmoved,
+    rows,
+    pads,
+    dx,
+    dp,
+    E: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    row = rows + token * (2 * E + 1)
+    count = tl.load(row + 2 * E)
+    acc = tl.zeros([BLOCK], tl.float32)
+    for j in range(count):
+        dst = tl.load(row + j).to(tl.int64)
+        expert = tl.load(row + E + j)
+        if pads is not None:
+            dst += tl.load(pads + expert)
+        acc += tl.load(dout + dst * H + cols, cols < H, 0.0).to(tl.float32)
+        if dp is not None:
+            if tl.program_id(1) == 0:
+                tl.store(dp + token * E + expert, tl.load(dmoved + dst))
+    tl.store(dx + token * H + cols, acc, cols < H)
+
+
+class _Permute(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kernel, inp, routing, size, probs, pads):
+        out, rows, moved = kernel(inp, routing, size, probs, pads)
+        ctx.save_for_backward(rows, pads)
+        ctx.shape = inp.shape
+        ctx.experts = routing.size(1)
+        if probs is None:
+            ctx.mark_non_differentiable(moved)
+        return out, rows, moved
+
+    @staticmethod
+    def backward(ctx, dout, _, dmoved):
+        rows, pads = ctx.saved_tensors
+        n, h = ctx.shape
+        dx = dout.new_empty(ctx.shape)
+        dp = dmoved.new_zeros((n, ctx.experts)) if ctx.needs_input_grad[4] else None
+        if dx.numel():
+            block = min(1024, triton.next_power_of_2(h))
+            with torch_device_fn.device(dx.device):
+                _permute_backward[(n, triton.cdiv(h, block))](
+                    dout.contiguous(),
+                    dmoved.contiguous() if dp is not None else None,
+                    rows,
+                    pads.contiguous() if pads is not None else None,
+                    dx,
+                    dp,
+                    ctx.experts,
+                    h,
+                    block,
+                )
+        return None, dx, None, None, dp, None
+
+
+@with_backward(_Permute, 0, 3)
 def moe_permute_mask_map(
     inp, routing_map, num_out_tokens, probs=None, pad_offsets=None
 ):
