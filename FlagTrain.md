@@ -1,8 +1,8 @@
-# FlagTrain 算子测试结果
+# FlagTrain Operator Benchmark Results
 
-> 更新时间：2026-12-24 00:04（UTC+8）
+> Last updated 2026-12-24 00:04 (UTC+8)
 
-| 算子 | 算子标准命名 | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | H800 | PPU-ZW810E | Ascend910B | S60 | H100 | H20 | W7900D | BW1100 | L600 |
+| Operator | Standard Operator Name | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | H800 | PPU-ZW810E | Ascend910B | S60 | H100 | H20 | W7900D | BW1100 | L600 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | dsa_indexer_loss_auto_scaler | - | 1.01 | 0.99 | 1.07 | 1.04 | 0.99 | 1.08 | 1.10 | 3.02 | / | / | / | / | / | / |
 | fused_gated_norm | - | 1.05 | 1.36 | 1.32 | 2.94 | 0.94 | 1.06 | 1.46 | 2.91 | / | / | / | / | / | / |
