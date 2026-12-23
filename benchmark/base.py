@@ -372,21 +372,32 @@ class Benchmark:
     def set_train(self, train_op):
         self.train_op = train_op
 
+    # Losses and routers can also take floating-point metadata or frozen
+    # teacher inputs. By default differentiate every floating-point argument.
+    backward_input_indices = None
+
+    def _prepare_derivative(self, out, args):
+        inputs = [x for x in args if torch.is_tensor(x) and x.requires_grad]
+        outputs = (
+            (out,)
+            if torch.is_tensor(out)
+            else tuple(x for x in out if torch.is_tensor(x) and x.requires_grad)
+        )
+        grads = tuple(torch.randn_like(x) for x in outputs)
+
+        def derivative():
+            return torch.autograd.grad(
+                outputs, inputs, grad_outputs=grads, retain_graph=True
+            )
+
+        return derivative, inputs
+
     def get_latency(self, op, *args, _reference_candidate=False, **kwargs):
         fn = lambda: op(*args, **kwargs)
         if self.is_backward:
             # Building the graph is preparation: it happens before any timing
             # and, on its own, does not prove the derivative ran.
-            out = fn()
-            dout = torch.randn_like(out)
-            # fn = lambda: out.backward(dout, retain_graph=True)
-            xs = list(filter(lambda x: torch.is_tensor(x) and x.requires_grad, args))
-
-            def run_derivative():
-                return torch.autograd.grad(
-                    (out,), xs, grad_outputs=(dout,), retain_graph=True
-                )
-
+            run_derivative, xs = self._prepare_derivative(fn(), args)
             fn = run_derivative
             if _reference_candidate:
                 state = reference_execution()
@@ -503,10 +514,15 @@ class Benchmark:
             args = [
                 (
                     a.clone().requires_grad_()
-                    if torch.is_tensor(a) and torch.is_floating_point(a)
+                    if torch.is_tensor(a)
+                    and torch.is_floating_point(a)
+                    and (
+                        self.backward_input_indices is None
+                        or i in self.backward_input_indices
+                    )
                     else a
                 )
-                for a in args
+                for i, a in enumerate(args)
             ]
         return args, kwargs
 
@@ -661,15 +677,7 @@ class Benchmark:
         if not self.is_backward:
             return lambda: op(*args, **kwargs)
 
-        out = op(*args, **kwargs)
-        dout = torch.randn_like(out)
-        grad_inputs = [x for x in args if torch.is_tensor(x) and x.requires_grad]
-
-        def derivative():
-            return torch.autograd.grad(
-                (out,), grad_inputs, grad_outputs=(dout,), retain_graph=True
-            )
-
+        derivative, _ = self._prepare_derivative(op(*args, **kwargs), args)
         return derivative
 
     def _warmup_profile_case(self, case):
