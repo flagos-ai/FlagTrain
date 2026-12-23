@@ -74,7 +74,11 @@ def _torch_reference(
     elif score_function == "sigmoid":
         raw = raw.sigmoid()
     elif score_function == "sqrtsoftplus":
-        raw = F.softplus(raw).sqrt()
+        # MUSA softplus rounds distinct negative tails to zero, changing top-k ties.
+        if raw.device.type == "musa":
+            raw = torch.logaddexp(raw, raw.new_zeros(())).sqrt()
+        else:
+            raw = F.softplus(raw).sqrt()
     else:
         raise ValueError(f"Unknown score function: {score_function}")
     scores = raw
