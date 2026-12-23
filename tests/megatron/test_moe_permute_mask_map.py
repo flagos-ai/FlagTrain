@@ -37,7 +37,8 @@ def reference(inp, routing_map, num_out_tokens, probs, pad_offsets):
             inp.new_empty(0, dtype=probs.dtype if probs is not None else torch.float32),
         )
     dest = (routing_map.T.flatten().cumsum(0) - 1).reshape(experts, tokens).T
-    dest = dest.masked_fill((routing_map == 0) | (dest >= num_out_tokens), -1)
+    # MUSA masked_fill can miss entries when the routing mask is strided.
+    dest = torch.where((routing_map == 0) | (dest >= num_out_tokens), -1, dest)
     ordered, expert = dest.sort(dim=1, descending=True)
     row_map[:, :experts] = ordered
     row_map[:, experts : 2 * experts] = expert
