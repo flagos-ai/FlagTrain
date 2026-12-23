@@ -150,30 +150,27 @@ def _apply_activation(output, activation_raw):
 def mixed_gemm(
     output,
     hidden_states,
-    weight,
+    weights,
     scales,
-    bias,
+    biases=None,
+    *,
     num_bits,
     activation_raw,
-    *,
-    BLOCK_M=None,
-    BLOCK_N=None,
-    BLOCK_K=None,
-    num_warps=None,
-    num_stages=None,
 ):
     """Mixed-precision GEMM with weight-only integer quantization.
 
-    ``output = act(hidden_states @ dequantize(weight) + bias)``, written into ``output`` in
+    ``output = act(hidden_states @ dequantize(weights) + biases)``, written into ``output`` in
     place; ``hidden_states`` is never quantized.
 
     Args:
         output (Tensor): ``[m, n]``, same dtype as ``hidden_states``; written in place.
         hidden_states (Tensor): activations ``[m, k]`` (fp16 or bf16).
-        weight (Tensor): packed quantized weight, ``[k, ceil(n/2)]`` uint8 for int4 or
-            ``[k, n]`` uint8 for int8.
+        weights (Tensor): packed quantized weight, exposed as DeepSpeed's logical
+            ``[k, n]`` uint8 view at both widths. At int4 the buffer behind it holds
+            ``k * n / 2`` bytes, so the view is not contiguous; its strides are
+            ignored, as the binding ignores them.
         scales (Tensor): ``[n]`` per-output-channel scales, in the activation dtype.
-        bias (Tensor or None): ``[n]`` bias, in the activation dtype.
+        biases (Tensor or None): ``[n]`` bias, in the activation dtype.
         num_bits (int): 4 or 8.
         activation_raw (int): an ``ActivationType`` value.
 
@@ -182,13 +179,15 @@ def mixed_gemm(
     """
     logger.debug("TRAIN_ILUVATAR MIXED_GEMM")
 
+    # DeepSpeed-aligned public names; the helpers below keep the original ones.
+    weight = weights
+    bias = biases
+
     m, n, k = _check_launch_arguments(
         output, hidden_states, weight, scales, bias, num_bits, activation_raw
     )
 
-    # BLOCK_K is the decode tile; the other keywords tuned the fused kernel this backend
-    # does not run, and the vendor BLAS picks its own tiling.
-    block_k = _BLOCK_K if BLOCK_K is None else BLOCK_K
+    block_k = _BLOCK_K
 
     dense = _decode_dense(weight, scales, k, n, num_bits, hidden_states.dtype, block_k)
     torch.mm(hidden_states, dense.t(), out=output)
