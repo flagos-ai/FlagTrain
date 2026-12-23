@@ -26,7 +26,6 @@ import flag_train
 from flag_train.reference_candidate import select_candidate
 from flag_train.runtime import torch_device_fn
 from flag_train.testing import assert_close, assert_equal
-from tests.megatron._backward import check_backward
 
 try:
     from transformer_engine.pytorch.module.grouped_linear import GroupedLinear
@@ -341,10 +340,13 @@ def backward_reference(inp, m_splits, weights, biases=None):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_grouped_linear_backward(case, dtype):
     args = make_inputs(case, dtype, flag_train.device)
-    check_backward(
-        OP_NAME,
-        flag_train.megatron.grouped_linear,
-        backward_reference,
-        args,
-        inputs=(0, 2, 3),
-    )
+    inp, _, weights, biases = args
+    inputs = tuple(t.requires_grad_() for t in (inp, weights, biases) if t is not None)
+    candidate = _candidate(backward_reference)
+    expected = backward_reference(*args)
+    actual = candidate(*args)
+    rng = torch.Generator().manual_seed(4281)
+    grad = torch.randn(expected.shape, generator=rng).to(expected)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    actual_grads = torch.autograd.grad(actual, inputs, grad)
+    _compare(actual_grads, expected_grads)

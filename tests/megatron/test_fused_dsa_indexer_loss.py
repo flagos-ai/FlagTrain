@@ -26,7 +26,6 @@ import torch
 import flag_train
 from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_close, assert_equal
-from tests.megatron._backward import check_backward
 
 try:
     from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -465,12 +464,16 @@ def test_fused_dsa_indexer_loss_normalizes_external_lse(dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_dsa_indexer_loss_backward(case, dtype):
     args = make_inputs(case, dtype, flag_train.device)
-    check_backward(
-        OP_NAME,
-        flag_train.megatron.fused_dsa_indexer_loss,
-        _torch_reference if case.correctness_only else reference,
-        args,
-        inputs=(0, 1, 2),
-        outputs=(1,),
-        frozen=(3, 4),
+    ref = _torch_reference if case.correctness_only else reference
+    inputs = tuple(t.requires_grad_() for t in args[:3])
+    teacher = tuple(t.requires_grad_() for t in args[3:5])
+    _, expected = ref(*args)
+    _, actual = _candidate(ref)(*args)
+    rng = torch.Generator().manual_seed(4281)
+    grad = torch.randn(expected.shape, generator=rng).to(expected)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    actual_grads = torch.autograd.grad(
+        actual, inputs + teacher, grad, allow_unused=True
     )
+    assert all(g is None for g in actual_grads[3:])
+    _compare(actual_grads[:3], expected_grads)
