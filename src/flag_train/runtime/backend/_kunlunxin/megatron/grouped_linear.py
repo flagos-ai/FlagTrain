@@ -16,11 +16,14 @@
 
 import torch
 
+from flag_train.megatron._autograd import with_backward
+from flag_train.megatron.grouped_linear import _GroupedLinear
 from flag_train.megatron.grouped_linear import grouped_linear as _grouped_linear
 
 __all__ = ["grouped_linear"]
 
 
+@with_backward(_GroupedLinear, 0, 2, 3)
 def grouped_linear(inp, m_splits, weights, biases=None):
     if biases is None or inp.dtype not in (torch.float16, torch.bfloat16):
         return _grouped_linear(inp, m_splits, weights, biases)

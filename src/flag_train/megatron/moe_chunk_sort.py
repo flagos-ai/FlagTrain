@@ -39,6 +39,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["moe_chunk_sort"]
@@ -220,6 +221,27 @@ def _plan(N, H, M, K, si0, si1, so0, so1):
     return grid, consts
 
 
+class _ChunkSort(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kernel, inp, splits, order, probs):
+        out, moved, inverse = kernel(inp, splits, order, probs)
+        ctx.save_for_backward(inverse)
+        ctx.has_probs = probs is not None
+        if probs is None:
+            ctx.mark_non_differentiable(moved)
+        return out, moved, inverse
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_moved, _):
+        (inverse,) = ctx.saved_tensors
+        if not inverse.numel():
+            return None, grad_out, None, None, grad_moved if ctx.has_probs else None
+        grad_inp = grad_out.index_select(0, inverse)
+        grad_probs = grad_moved.index_select(0, inverse) if ctx.has_probs else None
+        return None, grad_inp, None, None, grad_probs
+
+
+@with_backward(_ChunkSort, 0, 3)
 def moe_chunk_sort(inp, split_sizes, sorted_idxs, probs=None):
     if not inp.numel():
         reordered = (

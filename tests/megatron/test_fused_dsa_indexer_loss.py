@@ -26,6 +26,7 @@ import torch
 import flag_train
 from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_close, assert_equal
+from tests.megatron._backward import check_backward
 
 try:
     from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -457,3 +458,19 @@ def test_fused_dsa_indexer_loss_normalizes_external_lse(dtype):
     expected = _torch_reference(*args)
     _compare(actual, expected)
     assert actual[1].dtype == torch.float32
+
+
+@pytest.mark.fused_dsa_indexer_loss_backward
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fused_dsa_indexer_loss_backward(case, dtype):
+    args = make_inputs(case, dtype, flag_train.device)
+    check_backward(
+        OP_NAME,
+        flag_train.megatron.fused_dsa_indexer_loss,
+        _torch_reference if case.correctness_only else reference,
+        args,
+        inputs=(0, 1, 2),
+        outputs=(1,),
+        frozen=(3, 4),
+    )

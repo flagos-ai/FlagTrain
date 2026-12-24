@@ -15,9 +15,11 @@
 
 """TransformerEngine mask-map unpermute for ordinary floating tensors."""
 
+import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["moe_unpermute_mask_map"]
@@ -79,6 +81,80 @@ def _unpermute_kernel(
     )
 
 
+@triton.jit
+def _unpermute_backward(
+    dout,
+    inp,
+    rows,
+    probs,
+    pads,
+    dx,
+    dp,
+    E: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    row = rows + token * (2 * E + 1)
+    count = tl.load(row + 2 * E)
+    for j in range(count):
+        dst = tl.load(row + j).to(tl.int64)
+        expert = tl.load(row + E + j)
+        if pads is not None:
+            dst += tl.load(pads + expert)
+        weight = 1.0
+        if probs is not None:
+            weight = tl.load(probs + token * E + expert).to(tl.float32)
+        dot = tl.zeros([BLOCK], tl.float32)
+        for offset in range(0, H, BLOCK):
+            cols = offset + tl.arange(0, BLOCK)
+            grad = tl.load(dout + token * H + cols, cols < H, 0.0).to(tl.float32)
+            tl.store(dx + dst * H + cols, grad * weight, cols < H)
+            if dp is not None:
+                value = tl.load(inp + dst * H + cols, cols < H, 0.0)
+                dot += grad * value.to(tl.float32)
+        if dp is not None:
+            tl.store(dp + token * E + expert, tl.sum(dot, 0))
+
+
+class _Unpermute(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kernel, inp, rows, probs, n, e, h, pads):
+        ctx.save_for_backward(
+            inp if ctx.needs_input_grad[3] else None, rows, probs, pads
+        )
+        ctx.shape = inp.shape
+        ctx.experts = e
+        return kernel(inp, rows, probs, n, e, h, pads)
+
+    @staticmethod
+    def backward(ctx, dout):
+        inp, rows, probs, pads = ctx.saved_tensors
+        dx = dout.new_zeros(ctx.shape)
+        dp = (
+            torch.zeros_like(probs, memory_format=torch.contiguous_format)
+            if inp is not None
+            else None
+        )
+        if dx.numel() and dout.numel():
+            n, h = dout.shape
+            with torch_device_fn.device(dx.device):
+                _unpermute_backward[(n,)](
+                    dout.contiguous(),
+                    inp.contiguous() if inp is not None else None,
+                    rows.contiguous(),
+                    probs.contiguous() if probs is not None else None,
+                    pads.contiguous() if pads is not None else None,
+                    dx,
+                    dp,
+                    ctx.experts,
+                    h,
+                    min(1024, triton.next_power_of_2(h)),
+                )
+        return None, dx, None, dp, None, None, None, None
+
+
+@with_backward(_Unpermute, 0, 2)
 def moe_unpermute_mask_map(
     inp, row_id_map, merging_probs, num_tokens, num_experts, hidden_size, pad_offsets
 ):

@@ -26,6 +26,7 @@ import flag_train
 from flag_train.reference_candidate import select_candidate
 from flag_train.runtime import torch_device_fn
 from flag_train.testing import assert_close, assert_equal
+from tests.megatron._backward import check_backward
 
 try:
     from transformer_engine.pytorch.module.grouped_linear import GroupedLinear
@@ -73,9 +74,9 @@ def _torch_reference(inp, m_splits, weights, biases=None):
 
 
 @torch.no_grad()
-def make_reference_module(inp, m_splits, weights, biases=None):
+def make_reference_module(inp, m_splits, weights, biases=None, *, backward=False):
     # The FP32 candidate follows the Torch reference's TF32 rounding.
-    if GroupedLinear is None or inp.dtype == torch.float32:
+    if GroupedLinear is None or (inp.dtype == torch.float32 and not backward):
         return None
     options = (
         {"use_grouped_tensor": False}
@@ -90,7 +91,7 @@ def make_reference_module(inp, m_splits, weights, biases=None):
         params_dtype=inp.dtype,
         device=inp.device,
         **options,
-    ).eval()
+    ).train(backward)
     for i, weight in enumerate(weights):
         getattr(module, f"weight{i}").copy_(weight)
         if biases is not None:
@@ -307,3 +308,43 @@ def test_grouped_linear_switch_split_dtype(first_dtype, second_dtype, host_split
     for dtype in (first_dtype, second_dtype):
         args = (inp, torch.tensor([3, 5], dtype=dtype, device=splits_device), weights)
         _compare(_observe(fn, args), _observe(_torch_reference, args))
+
+
+def backward_reference(inp, m_splits, weights, biases=None):
+    # The BW1000 TE build cannot load the gfx936 hipBLASLt library, even for
+    # FP32 gradients. Exercise all dtypes against the existing Torch oracle.
+    if GroupedLinear is None or 0 in m_splits or flag_train.vendor_name == "hygon":
+        # TF32 applies to both operands of dgrad and wgrad, not the bias reduction.
+        if inp.dtype == torch.float32:
+            inp = _tf32_rne(inp) + (inp - inp.detach())
+            weights = _tf32_rne(weights) + (weights - weights.detach())
+        results = []
+        for i, chunk in enumerate(inp.split(m_splits)):
+            result = F.linear(chunk, weights[i])
+            if inp.dtype == torch.float32:
+                result.register_hook(_tf32_rne)
+            results.append(result if biases is None else result + biases[i])
+        return torch.cat(results)
+    module = make_reference_module(inp, m_splits, weights, biases, backward=True)
+    params = {f"weight{i}": w for i, w in enumerate(weights)}
+    if biases is not None:
+        params.update({f"bias{i}": b for i, b in enumerate(biases)})
+    # TE clears its saved views after computing weight gradients.
+    with torch.autograd.graph.saved_tensors_hooks(
+        torch.Tensor.detach, torch.Tensor.detach
+    ):
+        return torch.func.functional_call(module, params, (inp, m_splits))
+
+
+@pytest.mark.grouped_linear_backward
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_grouped_linear_backward(case, dtype):
+    args = make_inputs(case, dtype, flag_train.device)
+    check_backward(
+        OP_NAME,
+        flag_train.megatron.grouped_linear,
+        backward_reference,
+        args,
+        inputs=(0, 2, 3),
+    )

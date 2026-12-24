@@ -25,11 +25,19 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["grouped_linear"]
 
 _HPAD = 4  # host split scalars carried in the kernel signature
+
+
+@triton.jit
+def _round_tf32(value):
+    bits = value.to(tl.int32, bitcast=True)
+    bits = (bits + 4095 + ((bits >> 13) & 1)) & -8192
+    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -104,12 +112,8 @@ def _grouped_linear_kernel(
             other=0.0,
         )
         if IS_FP32:
-            ai = a.to(tl.int32, bitcast=True)
-            ai = (ai + 4095 + ((ai >> 13) & 1)) & -8192
-            a = ai.to(tl.float32, bitcast=True)
-            wi = w.to(tl.int32, bitcast=True)
-            wi = (wi + 4095 + ((wi >> 13) & 1)) & -8192
-            w = wi.to(tl.float32, bitcast=True)
+            a = _round_tf32(a)
+            w = _round_tf32(w)
         acc = tl.dot(a, tl.trans(w), acc)
 
     if HAS_BIAS:
@@ -145,6 +149,105 @@ def _blocks(n_rows, N, K):
     return 32, bn, bk
 
 
+@triton.jit
+def _grouped_weight_backward(
+    x,
+    dy,
+    dw,
+    db,
+    splits,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    G: tl.constexpr,
+    DEVICE_SPLITS: tl.constexpr,
+    FP32: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    g = tl.program_id(2)
+    start = tl.full((), 0, tl.int64)
+    size = tl.full((), 0, tl.int64)
+    for i in tl.static_range(G):
+        count = tl.load(splits + i) if DEVICE_SPLITS else splits[i]
+        start += tl.where(i < g, count, 0)
+        size = tl.where(i == g, count, size)
+
+    n = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    k = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK, BLOCK), tl.float32)
+    bias = tl.zeros((BLOCK,), tl.float32)
+    for off in range(0, size, BLOCK):
+        m = off + tl.arange(0, BLOCK)
+        rows = start + m
+        a = tl.load(
+            dy + rows[:, None] * N + n[None, :],
+            (m[:, None] < size) & (n[None, :] < N),
+            0.0,
+        )
+        b = tl.load(
+            x + rows[:, None] * K + k[None, :],
+            (m[:, None] < size) & (k[None, :] < K),
+            0.0,
+        )
+        if db is not None:
+            bias += tl.sum(a.to(tl.float32), 0)
+        if FP32:
+            a = _round_tf32(a)
+            b = _round_tf32(b)
+        acc = tl.dot(tl.trans(a), b, acc)
+    offsets = (g.to(tl.int64) * N + n[:, None]) * K + k[None, :]
+    tl.store(dw + offsets, acc, (n[:, None] < N) & (k[None, :] < K))
+    if db is not None:
+        if tl.program_id(1) == 0:
+            tl.store(db + g * N + n, bias, n < N)
+
+
+class _GroupedLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kernel, inp, splits, weights, biases):
+        ctx.save_for_backward(inp, weights)
+        ctx.splits = splits.clone() if torch.is_tensor(splits) else tuple(splits)
+        ctx.bias_dtype = biases.dtype if biases is not None else None
+        return kernel(inp, splits, weights, biases)
+
+    @staticmethod
+    def backward(ctx, grad):
+        inp, weights = ctx.saved_tensors
+        g, n, k = weights.shape
+        grad = grad.contiguous()
+        dw = weights.new_empty(weights.shape)
+        db = weights.new_empty((g, n), dtype=ctx.bias_dtype) if ctx.bias_dtype else None
+        with torch_device_fn.device(grad.device):
+            splits = ctx.splits
+            if torch.is_tensor(splits):
+                splits = splits.to(grad.device).contiguous()
+            dx = (
+                _run_contiguous(
+                    grad, splits, weights.transpose(1, 2).contiguous(), None
+                )
+                if n
+                else torch.zeros_like(inp)
+            )
+            if g * n * k:
+                grid = (triton.cdiv(n, 32), triton.cdiv(k, 32), g)
+                _grouped_weight_backward[grid](
+                    inp.contiguous(),
+                    grad,
+                    dw,
+                    db,
+                    splits,
+                    n,
+                    k,
+                    g,
+                    torch.is_tensor(splits),
+                    inp.dtype == torch.float32,
+                    32,
+                )
+            elif db is not None:
+                db.zero_()
+        return None, dx, None, dw, db
+
+
+@with_backward(_GroupedLinear, 0, 2, 3)
 def grouped_linear(inp, m_splits, weights, biases=None):
     with torch_device_fn.device(inp.device):
         return _run_contiguous(

@@ -31,6 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["fused_dsa_indexer_loss"]
@@ -407,6 +408,116 @@ def _scalar_arg(x, device):
     return float(x), torch.empty(1, device=device, dtype=torch.float32), False
 
 
+class _IndexerLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        kernel,
+        q,
+        weights,
+        k,
+        query,
+        key,
+        scale,
+        topk,
+        coeff,
+        mask,
+        sparse,
+        starts,
+        ends,
+        positions,
+        valid,
+        per_token,
+        relu,
+        lse,
+    ):
+        indices, loss = kernel(
+            q,
+            weights,
+            k,
+            query,
+            key,
+            scale,
+            topk,
+            coeff,
+            mask,
+            sparse,
+            starts,
+            ends,
+            positions,
+            valid,
+            per_token,
+            relu,
+            lse,
+        )
+        ctx.save_for_backward(
+            q,
+            weights,
+            k,
+            query,
+            key,
+            indices,
+            mask,
+            starts,
+            ends,
+            positions,
+            valid,
+            lse,
+        )
+        ctx.options = (scale, coeff, sparse, per_token, relu)
+        return indices, loss
+
+    @staticmethod
+    def backward(ctx, _, grad_loss):
+        (
+            q,
+            weights,
+            k,
+            query,
+            key,
+            indices,
+            mask,
+            starts,
+            ends,
+            positions,
+            valid,
+            lse,
+        ) = ctx.saved_tensors
+        scale, coeff, sparse, per_token, relu = ctx.options
+        if starts is not None:
+            starts, ends = starts.to(q.device), ends.to(q.device)
+            if positions is not None:
+                positions = positions.to(q.device)
+        if valid is not None:
+            valid = valid.to(device=q.device, dtype=torch.bool)
+        if lse is not None:
+            lse = lse.float()
+        # Recompute the KL distributions with the exact routing chosen in forward.
+        grads = _wide_indexer_loss(
+            q,
+            weights,
+            k,
+            query,
+            key,
+            scale,
+            indices.size(-1),
+            coeff,
+            mask,
+            sparse,
+            starts,
+            ends,
+            positions,
+            valid,
+            per_token,
+            relu,
+            lse,
+            indices=indices,
+            grad_loss=grad_loss,
+        )
+        return (None, *grads) + (None,) * 14
+
+
+@with_backward(_IndexerLoss, 0, 1, 2)
 def fused_dsa_indexer_loss(
     q,
     weights,
@@ -670,6 +781,9 @@ def _wide_indexer_loss(
     per_token,
     use_relu,
     external_lse,
+    *,
+    indices=None,
+    grad_loss=None,
 ):
     # The wide path keeps the same two stages as Megatron: routing, then KL.
     sq, batch = q.shape[:2]
@@ -677,6 +791,7 @@ def _wide_indexer_loss(
     scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float())
     if use_relu:
         scores.clamp_min_(0)
+    head_scores = scores if grad_loss is not None else None
     scores = (scores * weights.float().transpose(0, 1).unsqueeze(-1)).sum(dim=2)
     if starts is not None:
         positions = (
@@ -696,8 +811,9 @@ def _wide_indexer_loss(
         else:
             scores = scores + mask
         valid = torch.isfinite(loss_mask)
-    best, indices = scores.topk(min(int(topk), sk))
-    indices = indices.masked_fill(best == -torch.inf, -1)
+    if indices is None:
+        best, indices = scores.topk(min(int(topk), sk))
+        indices = indices.masked_fill(best == -torch.inf, -1)
     if sparse_loss:
         selected = torch.zeros_like(scores, dtype=torch.int32)
         selected.scatter_add_(-1, indices.clamp_min(0), (indices >= 0).int())
@@ -740,6 +856,26 @@ def _wide_indexer_loss(
         else torch.where(mass > 0, mass, 1)
     )
     probs = probs / denom
+    if grad_loss is not None:
+        # d KL(teacher || softmax(scores)) / d scores, including zero-mass rows.
+        delta = (
+            log_index.exp().masked_fill(~valid, 0) * probs.sum(-1, keepdim=True) - probs
+        )
+        count = batch * sq
+        if query_valid_rows is not None:
+            rows = query_valid_rows.expand(batch, sq)
+            delta = delta * rows.unsqueeze(-1)
+            count = rows.sum().clamp_min(1)
+        delta = delta * (grad_loss * loss_coeff / (1 if per_token else count))
+        delta = delta.transpose(0, 1).unsqueeze(2)
+        scores_by_head = head_scores.transpose(0, 1)
+        dw = (delta * scores_by_head).sum(-1)
+        ds = delta * weights.float().unsqueeze(-1)
+        if use_relu:
+            ds = ds * (scores_by_head > 0)
+        dq = torch.einsum("sbht,tbd->sbhd", ds, k.float())
+        dk = torch.einsum("sbht,sbhd->tbd", ds, q.float())
+        return dq.to(q.dtype), dw.to(weights.dtype), dk.to(k.dtype)
     loss = (probs * (probs.clamp_min(1e-10).log() - log_index)).sum(dim=-1)
     count = loss.numel()
     if query_valid_rows is not None:

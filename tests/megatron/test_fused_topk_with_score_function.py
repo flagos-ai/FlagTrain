@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import flag_train
 from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_close, assert_equal
+from tests.megatron._backward import check_backward
 
 try:
     from transformer_engine.pytorch.router import (
@@ -64,6 +65,8 @@ def _torch_reference(
     expert_bias,
     routing_map_format="bytemap",
 ):
+    if expert_bias is not None:
+        expert_bias = expert_bias.detach()
     leading = logits.shape[:-1]
     raw = logits.reshape(-1, logits.size(-1)).float()
     if score_function == "softmax":
@@ -339,3 +342,19 @@ def test_fused_topk_without_group_topk_ignores_num_groups():
     expected = _observe(_torch_reference, args)
     args[3] = 4
     _compare(_observe(_candidate(_torch_reference), args), expected)
+
+
+@pytest.mark.fused_topk_with_score_function_backward
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fused_topk_with_score_function_backward(case, dtype):
+    args = make_inputs(case, dtype, flag_train.device)
+    check_backward(
+        OP_NAME,
+        flag_train.megatron.fused_topk_with_score_function,
+        _torch_reference if case.correctness_only else reference,
+        args,
+        inputs=(0,),
+        outputs=(0,),
+        frozen=(7,),
+    )

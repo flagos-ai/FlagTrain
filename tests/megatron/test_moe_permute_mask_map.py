@@ -22,6 +22,7 @@ import torch
 
 import flag_train
 from flag_train.testing import assert_equal
+from tests.megatron._backward import check_backward
 
 
 def reference(inp, routing_map, num_out_tokens, probs, pad_offsets):
@@ -244,4 +245,42 @@ def test_moe_permute_zero_hidden_width():
     _compare(
         _observe(flag_train.megatron.moe_permute_mask_map, args),
         _observe(reference, args),
+    )
+
+
+try:
+    from transformer_engine.pytorch.permutation import (
+        moe_permute_mask_map_forward as backward_reference,
+    )
+except (ImportError, OSError):
+    backward_reference = None
+
+
+def _torch_backward_reference(inp, routing, size, probs, pads):
+    # TE routes activation gradients even when a selected probability was zero.
+    out, rows, _ = reference(inp, routing, size, None, pads)
+    if probs is None:
+        return out, rows, None
+    if not inp.numel():
+        return out, rows, probs.flatten()
+    _, _, moved = reference(inp, routing, size, probs, pads)
+    return out, rows, moved
+
+
+if backward_reference is None:
+    backward_reference = _torch_backward_reference
+
+
+@pytest.mark.moe_permute_mask_map_backward
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_moe_permute_mask_map_backward(case, dtype):
+    args = make_inputs(case, dtype, flag_train.device)
+    check_backward(
+        OP_NAME,
+        flag_train.megatron.moe_permute_mask_map,
+        _torch_backward_reference if case.correctness_only else backward_reference,
+        args,
+        inputs=(0, 3),
+        outputs=(0, 2) if args[3] is not None else (0,),
     )

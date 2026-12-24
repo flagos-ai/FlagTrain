@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_train.megatron._autograd import with_backward
+from flag_train.megatron.moe_permute_mask_map import _Permute
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["moe_permute_mask_map"]
@@ -221,6 +223,7 @@ def _run_contiguous(inp, routing_map, num_out_tokens, probs, pad_offsets):
     return permuted, row_id_map, permuted_probs
 
 
+@with_backward(_Permute, 0, 3)
 def moe_permute_mask_map(
     inp, routing_map, num_out_tokens, probs=None, pad_offsets=None
 ):

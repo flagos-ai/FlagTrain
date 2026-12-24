@@ -15,6 +15,8 @@
 
 """Time moe_chunk_sort using the same workload and reference as correctness."""
 
+from functools import partial
+
 import pytest
 
 import flag_train
@@ -56,12 +58,12 @@ def _params(case):
     )
 
 
-def _plans(_shape, _dtype):
+def _plans(_shape, _dtype, *, stage="call"):
     for case in CASES:
         if not case.correctness_only:
             yield BenchmarkCasePlan(
                 shape=_shapes(case),
-                params={**_params(case), "variant": case.variant, "stage": "call"},
+                params={**_params(case), "variant": case.variant, "stage": stage},
                 builder_args=(case,),
             )
 
@@ -71,16 +73,24 @@ def _build(plan, dtype, device):
     return args
 
 
-@pytest.mark.moe_chunk_sort
-def test_moe_chunk_sort_benchmark():
+def _run_benchmark(*, is_backward):
     bench = OperatorBenchmark(
         op_name=OP_NAME,
         torch_op=reference,
         dtypes=list(DTYPES),
-        is_backward=False,
-        case_fn=_plans,
+        is_backward=is_backward,
+        case_fn=partial(_plans, stage="backward") if is_backward else _plans,
         build_inputs_fn=_build,
     )
-    bench.op_name = OP_NAME
     bench.set_train(flag_train.megatron.moe_chunk_sort)
     bench.run()
+
+
+@pytest.mark.moe_chunk_sort
+def test_moe_chunk_sort_benchmark():
+    _run_benchmark(is_backward=False)
+
+
+@pytest.mark.moe_chunk_sort_backward
+def test_moe_chunk_sort_backward_benchmark():
+    _run_benchmark(is_backward=True)

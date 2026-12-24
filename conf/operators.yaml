@@ -177,6 +177,20 @@ ops:
   source: megatron.core.transformer.experimental_attention_variant.dsa
   stages:
   - stable: '0.0.0'
+- id: fused_dsa_indexer_loss_backward
+  description: Differentiate the indexer loss with respect to queries, head weights and keys.
+  for:
+  - FusedDSAIndexerLoss
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.transformer.experimental_attention_variant.dsa
+  stages:
+  - stable: '0.0.0'
 - id: fused_gated_norm
   description: 'Fused RMSNorm over the trailing dim plus SiLU gating, with an optional
     zero-centered weight offset. Forward only; the normalised activation is materialised
@@ -414,8 +428,36 @@ ops:
   source: transformer_engine.pytorch.router
   stages:
   - stable: '0.0.0'
+- id: fused_topk_with_score_function_backward
+  description: Compute router logit gradients for the selected experts.
+  for:
+  - fused_topk_with_score_function
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.router
+  stages:
+  - stable: '0.0.0'
 - id: grouped_linear
   description: Applies separate linear projections to groups of input rows.
+  for:
+  - GroupedLinear
+  labels:
+  - megatron
+  - linear
+  from:
+  - transformer_engine
+  kind:
+  - Linear
+  source: transformer_engine.pytorch.module.grouped_linear
+  stages:
+  - stable: '0.0.0'
+- id: grouped_linear_backward
+  description: Compute input, weight and optional bias gradients for grouped projections.
   for:
   - GroupedLinear
   labels:
@@ -555,6 +597,20 @@ ops:
   source: transformer_engine.pytorch.permutation
   stages:
   - stable: '0.0.0'
+- id: moe_chunk_sort_backward
+  description: Undo chunk sorting for activation and optional probability gradients.
+  for:
+  - moe_chunk_sort_backward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
 - id: moe_permute_mask_map
   description: Groups tokens by expert using a routing mask and returns their row mapping.
   for:
@@ -569,10 +625,39 @@ ops:
   source: transformer_engine.pytorch.permutation
   stages:
   - stable: '0.0.0'
+- id: moe_permute_mask_map_backward
+  description: Gather activation and probability gradients using the saved mask map.
+  for:
+  - moe_permute_mask_map_backward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
 - id: moe_unpermute_mask_map
   description: Restores token order from the expert row mapping with optional routing weights.
   for:
   - moe_unpermute_mask_map_forward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
+- id: moe_unpermute_mask_map_backward
+  description: Scatter token gradients and differentiate optional merging weights.
+  for:
+  - moe_unpermute_mask_map_backward_with_probs
+  - moe_unpermute_mask_map_backward_no_probs
   labels:
   - megatron
   - moe

@@ -18,6 +18,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from flag_train.megatron._autograd import with_backward
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["fused_topk_with_score_function"]
@@ -223,6 +224,92 @@ def _build_plan(num_experts, groups):
     return block_t, block_e, _next_pow2(groups), (num_experts + 7) // 8
 
 
+@triton.jit
+def _router_backward(
+    logits,
+    routes,
+    dout,
+    dx,
+    scale,
+    E: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BITMAP: tl.constexpr,
+    SCORE: tl.constexpr,
+    PRE: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    offsets = row * E + col
+    valid = col < E
+    if BITMAP:
+        bits = tl.load(routes + row * tl.cdiv(E, 8) + col // 8, valid, 0)
+        selected = ((bits >> (col % 8)) & 1) != 0
+    else:
+        selected = tl.load(routes + offsets, valid, 0) != 0
+    x = tl.load(logits + offsets, valid, 0.0).to(tl.float32)
+    dy = tl.load(dout + offsets, valid, 0.0).to(tl.float32)
+    dy = tl.where(selected, dy * scale, 0.0)
+    if SCORE == 0:
+        # Pre-softmax also differentiates the denominator's unselected logits.
+        z = tl.where(valid if PRE else selected, x, -float("inf"))
+        p = tl.softmax(z)
+        grad = p * (dy - tl.sum(p * dy, 0))
+    else:
+        sigmoid = tl.sigmoid(x)
+        if SCORE == 1:
+            y = sigmoid
+            derivative = sigmoid * (1.0 - sigmoid)
+        else:
+            y = tl.sqrt(tl.maximum(x, 0.0) + libdevice.log1p(tl.exp(-tl.abs(x))))
+            derivative = tl.where(y > 0.0, 0.5 * sigmoid / y, 0.0)
+        if NORMALIZE:
+            denom = tl.sum(tl.where(selected, y, 0.0), 0) + 1.0e-20
+            dy = (dy - tl.sum(dy * y, 0) / denom) / denom
+        grad = tl.where(selected, dy * derivative, 0.0)
+    tl.store(dx + offsets, grad, valid)
+
+
+class _RouterTopK(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kernel, logits, k, pre, groups, group_k, scale, score, bias, fmt):
+        probs, routes = kernel(logits, k, pre, groups, group_k, scale, score, bias, fmt)
+        ctx.mark_non_differentiable(routes)
+        ctx.save_for_backward(logits, routes)
+        ctx.params = (
+            1.0 if scale is None else scale,
+            getattr(fmt, "value", fmt) in (1, "bitmap_u8"),
+            _score_id(score),
+            pre,
+            k > 1,
+        )
+        return probs, routes
+
+    @staticmethod
+    def backward(ctx, dout, _):
+        logits, routes = ctx.saved_tensors
+        dx = torch.empty_like(logits, memory_format=torch.contiguous_format)
+        if dx.numel():
+            e = logits.size(-1)
+            scale, bitmap, score, pre, normalize = ctx.params
+            with torch_device_fn.device(dx.device):
+                _router_backward[(dx.numel() // e,)](
+                    logits.contiguous(),
+                    routes.contiguous(),
+                    dout.contiguous(),
+                    dx,
+                    scale,
+                    e,
+                    triton.next_power_of_2(e),
+                    bitmap,
+                    score,
+                    pre,
+                    normalize,
+                )
+        return (None, dx) + (None,) * 8
+
+
+@with_backward(_RouterTopK, 0)
 def fused_topk_with_score_function(
     logits,
     topk,

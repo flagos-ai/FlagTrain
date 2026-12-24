@@ -22,6 +22,7 @@ import torch
 
 import flag_train
 from flag_train.testing import assert_close, assert_equal
+from tests.megatron._backward import check_backward
 
 
 def reference(
@@ -295,4 +296,26 @@ def test_moe_unpermute_no_routed_input():
     _compare(
         _observe(flag_train.megatron.moe_unpermute_mask_map, args),
         _tensor_outputs(reference(*args)),
+    )
+
+
+try:
+    from transformer_engine.pytorch.permutation import (
+        moe_unpermute_mask_map_forward as backward_reference,
+    )
+except (ImportError, OSError):
+    backward_reference = _torch_reference
+
+
+@pytest.mark.moe_unpermute_mask_map_backward
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_moe_unpermute_mask_map_backward(case, dtype):
+    args = make_inputs(case, dtype, flag_train.device)
+    check_backward(
+        OP_NAME,
+        flag_train.megatron.moe_unpermute_mask_map,
+        backward_reference,
+        args,
+        inputs=(0, 2),
     )
