@@ -26,6 +26,8 @@ shape runs with the epilogue and bias state the baseline pairs it with, and
 both bit widths are swept.
 """
 
+import contextlib
+import io
 import math
 import warnings
 
@@ -60,40 +62,24 @@ _CASES = [
 
 _SHAPES = list(dict.fromkeys(shape for shape, _, _ in _CASES))
 
-# All four epilogues the runner instantiates.
-_ACTIVATIONS = [0, 1, 2, 6]
-_ACT_IDS = ["gelu", "relu", "silu", "identity"]
-
-# (activation, has_bias) -> the shapes the baseline pairs with that scenario.
-_SCENARIO_SHAPES = {}
-for _shape, _activation, _has_bias in _CASES:
-    _SCENARIO_SHAPES.setdefault((_activation, _has_bias), []).append(_shape)
-
-_ACT_IDS_BY_VALUE = dict(zip(_ACTIVATIONS, _ACT_IDS))
-_SCENARIO_PARAMS = [
-    pytest.param(
-        (activation, has_bias),
-        shapes,
-        id=f"{_ACT_IDS_BY_VALUE[activation]}-{'bias' if has_bias else 'no_bias'}",
-    )
-    for (activation, has_bias), shapes in _SCENARIO_SHAPES.items()
-]
-
 
 class MixedMoEGEMMBenchmark(base.GenericBenchmark):
     DEFAULT_SHAPES = _SHAPES
     DEFAULT_SHAPE_DESC = "experts, tokens_per_expert, K, N"
 
-    def __init__(self, *args, shapes=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._selected_shapes = shapes
-
     def set_shapes(self, shape_file=None):
-        shapes = self._selected_shapes
-        self.shapes = list(_SHAPES if shapes is None else shapes)
+        self.shapes = list(_SHAPES)
 
     def set_more_shapes(self):
         return []
+
+    def get_input_iter(self, dtype):
+        """Every case for both bit widths, so each dtype gets one table."""
+        for num_bits in (4, 8):
+            for shape, activation, has_bias in _CASES:
+                yield from self.input_fn(
+                    shape, dtype, self.device, num_bits, activation, has_bias
+                )
 
 
 # Backends on which DeepSpeed's CUTLASS MoE GEMM is expected to be usable.
@@ -165,9 +151,14 @@ def _load_deepspeed_mixed_moe_gemm():
         return None, None
 
     try:
-        from deepspeed.ops.op_builder import InferenceCutlassBuilder
+        # Importing DeepSpeed probes every op builder and prints a warning for
+        # each CUDA extension when the image has no ``nvcc``. Those probes run
+        # whether or not this baseline can use any of them, so keep that
+        # expected output out of the benchmark log.
+        with contextlib.redirect_stdout(io.StringIO()):
+            from deepspeed.ops.op_builder import InferenceCutlassBuilder
 
-        op = InferenceCutlassBuilder().load().mixed_moe_gemm
+            op = InferenceCutlassBuilder().load().mixed_moe_gemm
     except Exception as exc:  # noqa: BLE001
         return None, f"could not be loaded: {exc!r}"
 
@@ -286,22 +277,14 @@ def input_fn(shape, dtype, device, num_bits, activation, has_bias=True):
     not in ("nvidia", "hygon", "metax", "thead", "iluvatar", "ascend", "mthreads"),
     reason="Unsupported accelerator",
 )
-@pytest.mark.parametrize("num_bits", [4, 8])
-@pytest.mark.parametrize("scenario, shapes", _SCENARIO_PARAMS)
-def test_mixed_moe_gemm_perf(num_bits, scenario, shapes):
-    activation, has_bias = scenario
-
-    def make_inputs(shape, dtype, device):
-        yield from input_fn(shape, dtype, device, num_bits, activation, has_bias)
-
+def test_mixed_moe_gemm_perf():
+    """Time every case; each dtype's rows share one table."""
     print(f"\nBaseline: {_BASELINE}")
-    print(f"Scenario: activation={activation}, has_bias={has_bias}")
     bench = MixedMoEGEMMBenchmark(
-        input_fn=make_inputs,
+        input_fn=input_fn,
         op_name="mixed_moe_gemm",
         torch_op=torch_op,
         dtypes=[torch.float16, torch.bfloat16],
-        shapes=shapes,
     )
     bench.set_train(_train_op)
     bench.run()
