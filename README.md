@@ -133,7 +133,7 @@ Each operator or compute component implementation should include a corresponding
 
 ### Performance Testing
 
-See the [operator benchmark results](./FlagTrain-performance.md) in the repository root.
+See [`FlagTrain-performance.md`](./FlagTrain-performance.md) in the repository root for operator benchmark results.
 
 - Compare implementations under the same hardware, input, and precision conditions.
 - Describe the reference implementation, warm-up procedure, and timing method.
