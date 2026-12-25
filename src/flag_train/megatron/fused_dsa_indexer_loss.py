@@ -32,6 +32,7 @@ import triton
 import triton.language as tl
 
 from flag_train.megatron._autograd import with_backward
+from flag_train.runtime import device as runtime_device
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["fused_dsa_indexer_loss"]
@@ -579,7 +580,9 @@ def fused_dsa_indexer_loss(
             )
         non_compressed_lse = non_compressed_lse.float()
     # Wide score rows cannot be materialized in one Triton program.
-    if Sk > 1024:
+    # MUSA topk breaks ties differently from the leftmost-index reduction.
+    # Keep the native routing order for both the loss and its saved indices.
+    if Sk > 1024 or runtime_device.vendor_name == "mthreads":
         return _wide_indexer_loss(
             q,
             weights,
