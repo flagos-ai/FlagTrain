@@ -25,7 +25,6 @@ import torch.nn.functional as F
 import flag_train
 from flag_train.reference_candidate import select_candidate
 from flag_train.testing import assert_close, assert_equal
-from tests.megatron._backward import check_backward
 
 try:
     from transformer_engine.pytorch.router import (
@@ -349,12 +348,17 @@ def test_fused_topk_without_group_topk_ignores_num_groups():
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_fused_topk_with_score_function_backward(case, dtype):
     args = make_inputs(case, dtype, flag_train.device)
-    check_backward(
-        OP_NAME,
-        flag_train.megatron.fused_topk_with_score_function,
-        _torch_reference if case.correctness_only else reference,
-        args,
-        inputs=(0,),
-        outputs=(0,),
-        frozen=(7,),
+    ref = _torch_reference if case.correctness_only else reference
+    logits = args[0].requires_grad_()
+    bias = args[7]
+    inputs = (logits,) if bias is None else (logits, bias.requires_grad_())
+    expected, _ = ref(*args)
+    actual, _ = _candidate(ref)(*args)
+    rng = torch.Generator().manual_seed(4281)
+    grad = torch.randn(expected.shape, generator=rng).to(expected)
+    (expected_grad,) = torch.autograd.grad(expected, logits, grad)
+    actual_grad, *bias_grads = torch.autograd.grad(
+        actual, inputs, grad, allow_unused=True
     )
+    assert all(g is None for g in bias_grads)
+    assert_close(actual_grad, expected_grad, expected_grad.dtype)

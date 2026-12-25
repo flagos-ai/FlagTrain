@@ -23,8 +23,7 @@ import torch
 
 import flag_train
 from flag_train.reference_candidate import select_candidate
-from flag_train.testing import assert_equal
-from tests.megatron._backward import check_backward
+from flag_train.testing import assert_close, assert_equal
 
 
 def _torch_reference(inp, split_sizes, sorted_idxs, probs):
@@ -254,11 +253,20 @@ def test_moe_chunk_sort_zero_hidden_width():
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_moe_chunk_sort_backward(case, dtype):
     args = make_inputs(case, dtype, flag_train.device)
-    check_backward(
-        OP_NAME,
-        flag_train.megatron.moe_chunk_sort,
-        _torch_reference if case.correctness_only else reference,
-        args,
-        inputs=(0, 3),
-        outputs=(0, 1) if args[3] is not None else (0,),
-    )
+    inp, _, _, probs, *_ = args
+    inputs = tuple(t.requires_grad_() for t in (inp, probs) if t is not None)
+    ref = _torch_reference if case.correctness_only else reference
+    candidate = _candidate(ref)
+
+    def outputs(fn):
+        out, moved, _ = fn(*args)
+        return (out,) if probs is None else (out, moved)
+
+    expected = outputs(ref)
+    actual = outputs(candidate)
+    rng = torch.Generator().manual_seed(4281)
+    grads = tuple(torch.randn(t.shape, generator=rng).to(t) for t in expected)
+    expected_grads = torch.autograd.grad(expected, inputs, grads)
+    actual_grads = torch.autograd.grad(actual, inputs, grads)
+    for got, wanted in zip(actual_grads, expected_grads, strict=True):
+        assert_close(got, wanted, wanted.dtype)
