@@ -13,16 +13,21 @@
 # limitations under the License.
 
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.runtime import driver
 
 from flag_train.megatron._autograd import with_backward
+from flag_train.runtime import device as runtime_device
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["fused_topk_with_score_function"]
 
+_ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
 _BIG = tl.constexpr(1073741824)
 _EPS = tl.constexpr(1e-20)
 
@@ -225,6 +230,21 @@ def _build_plan(num_experts, groups):
 
 
 @triton.jit
+def _log1p_stable(y):
+    """Stable log1p on CANN, where libdevice.log1p is unavailable.
+
+    For small y the naive `log(1 + y)` collapses to 0.0 (the information below
+    the 1.0 ulp is lost), which destroys the ordering of saturated softplus
+    tails.  A 4-term Taylor series keeps full relative accuracy for y < 0.0625;
+    above the cut-over `log(1 + y)` already has <2e-6 relative error.
+    """
+    if not _ASCEND:
+        return libdevice.log1p(y)
+    ser = y - (y * y) * (0.5 - y * (0.3333333333333333 - y * 0.25))
+    return tl.where(y < 0.0625, ser, tl.log(1.0 + y))
+
+
+@triton.jit
 def _router_backward(
     logits,
     routes,
@@ -244,7 +264,7 @@ def _router_backward(
     valid = col < E
     if BITMAP:
         bits = tl.load(routes + row * tl.cdiv(E, 8) + col // 8, valid, 0)
-        selected = ((bits >> (col % 8)) & 1) != 0
+        selected = valid & (((bits >> (col % 8)) & 1) != 0)
     else:
         selected = tl.load(routes + offsets, valid, 0) != 0
     x = tl.load(logits + offsets, valid, 0.0).to(tl.float32)
@@ -261,7 +281,7 @@ def _router_backward(
             y = sigmoid
             derivative = sigmoid * (1.0 - sigmoid)
         else:
-            y = tl.sqrt(tl.maximum(x, 0.0) + libdevice.log1p(tl.exp(-tl.abs(x))))
+            y = tl.sqrt(tl.maximum(x, 0.0) + _log1p_stable(tl.exp(-tl.abs(x))))
             derivative = tl.where(y > 0.0, 0.5 * sigmoid / y, 0.0)
         if NORMALIZE:
             denom = tl.sum(tl.where(selected, y, 0.0), 0) + 1.0e-20
@@ -309,7 +329,64 @@ class _RouterTopK(torch.autograd.Function):
         return (None, dx) + (None,) * 8
 
 
-@with_backward(_RouterTopK, 0)
+@lru_cache(maxsize=128)
+def _compile_backward(device, dtype, route_dtype, params):
+    # Only retain code. Launches use the current stream and fresh gradient buffers.
+    return _router_backward.warmup(dtype, route_dtype, dtype, dtype, *params, grid=(1,))
+
+
+class _PreparedTopK(_RouterTopK):
+    """Prepare the launch on BW1000 and PPU where dispatch dominates small rows."""
+
+    @staticmethod
+    def forward(ctx, kernel, logits, *args):
+        probs, routes = _RouterTopK.forward(ctx, kernel, logits, *args)
+        ctx.launch = None
+        if (
+            logits.numel()
+            and logits.is_contiguous()
+            and logits.data_ptr() % 16 == 0
+            and isinstance(ctx.params[0], (int, float))
+        ):
+            e = logits.size(-1)
+            scale, bitmap, score, pre, normalize = ctx.params
+            params = (
+                float(scale),
+                e,
+                triton.next_power_of_2(e),
+                bitmap,
+                score,
+                pre,
+                normalize,
+            )
+            device = logits.device
+            with torch_device_fn.device(device):
+                compiled = _compile_backward(device, logits.dtype, routes.dtype, params)
+                run = compiled[(logits.numel() // e, 1, 1)]
+                ctx.launch = (
+                    run,
+                    driver.active.get_current_stream,
+                    device.index,
+                    params,
+                )
+        return probs, routes
+
+    @staticmethod
+    def backward(ctx, dout, _):
+        if ctx.launch is None or not dout.is_contiguous() or dout.data_ptr() % 16:
+            return _RouterTopK.backward(ctx, dout, _)
+        x, routes = ctx.saved_tensors
+        dx = torch.empty_like(x)
+        run, stream, device, params = ctx.launch
+        # Query at backward time: training may switch streams between calls.
+        run(x, routes, dout, dx, *params, stream=stream(device))
+        return (None, dx) + (None,) * 8
+
+
+@with_backward(
+    _PreparedTopK if runtime_device.vendor_name in ("hygon", "thead") else _RouterTopK,
+    0,
+)
 def fused_topk_with_score_function(
     logits,
     topk,

@@ -30,16 +30,16 @@ import triton
 import triton.language as tl
 
 from flag_train.megatron._autograd import with_backward
-from flag_train.megatron.fused_topk_with_score_function import _RouterTopK
+from flag_train.megatron.fused_topk_with_score_function import (
+    _log1p_stable,
+    _RouterTopK,
+)
 from flag_train.runtime import torch_device_fn
 
 __all__ = ["fused_topk_with_score_function"]
 
 _BIG = tl.constexpr(1073741824)
 _EPS = tl.constexpr(1e-20)
-
-# argument below which the log1p Taylor series is used (error ~ y^5/5)
-_L1P_T = tl.constexpr(0.0625)
 
 _PLANS = {}
 
@@ -59,19 +59,6 @@ _FORMAT_IDS = {
     "bitmap_u8": 1,
     "bitmap": 1,
 }
-
-
-@triton.jit
-def _log1p_stable(y):
-    """log1p for y >= 0 without libdevice.log1p (unavailable on this target).
-
-    For small y the naive `log(1 + y)` collapses to 0.0 (the information below
-    the 1.0 ulp is lost), which destroys the ordering of saturated softplus
-    tails.  A 4-term Taylor series keeps full relative accuracy for y < 0.0625;
-    above the cut-over `log(1 + y)` already has <2e-6 relative error.
-    """
-    ser = y - (y * y) * (0.5 - y * (0.3333333333333333 - y * 0.25))
-    return tl.where(y < _L1P_T, ser, tl.log(1.0 + y))
 
 
 @triton.jit
@@ -347,8 +334,9 @@ def fused_topk_with_score_function(
         plan = _build_plan(num_experts, groups)
         _PLANS[ckey] = plan
     block_t, block_e, block_g, nb = plan
-    if sf == _SF_IDS["sqrtsoftplus"]:
-        # Multi-row sqrtsoftplus selection can emit empty rows on CANN 9.0.
+    if sf == _SF_IDS["sqrtsoftplus"] or (selected_groups and block_e <= 32):
+        # Multi-row selection can lose routes on CANN 9.0 for sqrtsoftplus
+        # and narrow grouped reductions. Backward reuses this exact map.
         block_t = 1
 
     scale = 1.0 if scaling_factor is None else float(scaling_factor)
@@ -360,7 +348,10 @@ def fused_topk_with_score_function(
     device = x.device
     probs = torch.empty_like(x)
     if is_bitmap:
-        rmap = torch.empty((num_tokens, nb), dtype=torch.uint8, device=device)
+        # CANN writes in 32-byte units. Adjacent programs must not update
+        # the same unit when each packed routing row is only a few bytes.
+        stride = nb if block_t * nb % 32 == 0 else triton.cdiv(nb, 32) * 32
+        rmap = torch.empty((num_tokens, stride), dtype=torch.uint8, device=device)
     else:
         rmap = torch.empty((num_tokens, num_experts), dtype=torch.uint8, device=device)
 
@@ -385,12 +376,14 @@ def fused_topk_with_score_function(
                 kg,
                 block_g,
                 k,
-                nb,
+                stride if is_bitmap else nb,
                 gs,
                 block_t,
                 block_e,
             )
 
+    if is_bitmap and stride != nb:
+        rmap = rmap[:, :nb].contiguous()
     if len(shape) != 2:
         probs = probs.view(shape)
         rmap = rmap.view(shape[:-1] + ((nb,) if is_bitmap else (num_experts,)))
