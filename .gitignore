@@ -40,3 +40,4 @@ benchmark/*.json
 checkpoints/
 runs/
 wandb/
+src/flag_train/_version.py

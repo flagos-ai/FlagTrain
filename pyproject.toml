@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77", "setuptools_scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "flag-train"
-version = "0.0.0"
+dynamic = ["version"]
 description = "Triton-based training operators and compute components for FlagOS"
 readme = "README.md"
 license = "Apache-2.0"
@@ -63,3 +63,7 @@ exclude-dependencies = [
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["flag_train*"]
+
+[tool.setuptools_scm]
+version_scheme = "no-guess-dev"
+fallback_version = "0.0.0"
