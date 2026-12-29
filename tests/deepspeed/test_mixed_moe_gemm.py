@@ -33,6 +33,14 @@ pytestmark = [
     ),
 ]
 
+# Tests marked with this exercise an Ascend-specific kernel path (the
+# separated 4-/8-bit Cube kernels, packed 4-bit decode, or the capped
+# multi-launch grid splitting). Skip them on other vendors.
+_ASCEND_ONLY = pytest.mark.skipif(
+    flag_train.vendor_name != "ascend",
+    reason="Exercises an Ascend-specific mixed_moe_gemm kernel path",
+)
+
 _ACTIVATIONS = {0: F.gelu, 1: F.relu, 2: F.silu, 6: lambda x: x}
 _CASES = [
     ([37], 128, 64),
@@ -274,6 +282,39 @@ def test_mixed_moe_gemm_large_k(num_bits, dtype):
     flag_train.deepspeed.mixed_moe_gemm(
         output, x, weights, scales, rows, biases, num_bits=num_bits, activation=2
     )
+    _assert_close(output, expected)
+
+
+@_ASCEND_ONLY
+@pytest.mark.parametrize("num_bits", [4, 8])
+def test_mixed_moe_gemm_many_expert_tiles(num_bits):
+    """Catch Cube kernel grid overflow on many-expert, wide-N tiles."""
+    counts = [16] * 128
+    output, x, weights, scales, biases, rows, signed = _inputs(
+        counts, 64, 257, num_bits, torch.float16
+    )
+    expected = _reference(x, signed, scales, biases, counts, 6)
+    result = flag_train.deepspeed.mixed_moe_gemm(
+        output, x, weights, scales, rows, biases, num_bits=num_bits
+    )
+    assert result is output
+    _assert_close(output, expected)
+
+
+@_ASCEND_ONLY
+def test_mixed_moe_gemm_ascend_4bit_odd_n_logical_view():
+    """Ascend packed-byte 4-bit path with odd N, logical view and BF16 output."""
+    counts = [0, 3, 1, 0, 7]
+    output, x, weights, scales, biases, rows, signed = _inputs(
+        counts, 71, 35, 4, torch.bfloat16
+    )
+    experts, k, _ = weights.shape
+    logical = torch.as_strided(weights, (experts, k, 35), (0, 0, 1))
+    expected = _reference(x, signed, scales, biases, counts, 6)
+    result = flag_train.deepspeed.mixed_moe_gemm(
+        output, x, logical, scales, rows, biases, num_bits=4
+    )
+    assert result is output
     _assert_close(output, expected)
 
 
