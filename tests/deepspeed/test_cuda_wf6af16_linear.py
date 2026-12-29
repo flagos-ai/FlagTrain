@@ -271,6 +271,10 @@ else:
 requires_deepspeed_reference = pytest.mark.skipif(
     _deepspeed_cuda_wf6af16 is None, reason=_ORACLE_SKIP_REASON
 )
+requires_ascend = pytest.mark.skipif(
+    flag_train.vendor_name != "ascend",
+    reason="Ascend-specific cuda_wf6af16_linear implementation test",
+)
 
 
 def _make_case(tokens, in_channels, out_channels, seed=0):
@@ -304,6 +308,17 @@ def _run_train(hidden, weights_2bit, weights_4bit, scales):
         out_channels,
         tokens,
         in_channels,
+    )
+
+
+def _assert_train_close_to_ref(hidden, weights_2bit, weights_4bit, scales):
+    train_out = _run_train(hidden, weights_2bit, weights_4bit, scales)
+    ref_out = cuda_wf6af16_ref(hidden, weights_2bit, weights_4bit, scales)
+    utils.train_assert_close(
+        utils.to_reference(train_out),
+        utils.to_reference(ref_out),
+        torch.float16,
+        reduce_dim=hidden.shape[1],
     )
 
 
@@ -369,6 +384,90 @@ def test_cuda_wf6af16_linear_rejects_bad_inputs():
         flag_train.deepspeed.cuda_wf6af16_linear(
             output, noncontig, weights_2bit, weights_4bit, scales, 256, 7, 512
         )
+
+
+@pytest.mark.cuda_wf6af16_linear
+@requires_ascend
+def test_cuda_wf6af16_linear_rejects_mixed_devices():
+    """Ascend checks every tensor is on the same device before launch."""
+    hidden, weights_2bit, weights_4bit, scales = _make_case(7, 512, 256)
+    output = torch.empty((7, 256), dtype=torch.float16, device=hidden.device)
+    with pytest.raises(AssertionError):
+        flag_train.deepspeed.cuda_wf6af16_linear(
+            output,
+            hidden,
+            weights_2bit,
+            weights_4bit,
+            scales.cpu(),
+            256,
+            7,
+            512,
+        )
+
+
+@pytest.mark.cuda_wf6af16_linear
+@requires_ascend
+def test_cuda_wf6af16_linear_zero_tokens():
+    """Zero-token calls return an empty output without launching kernels."""
+    for shape in [(0, 64, 64), (0, 4096, 512)]:
+        hidden, weights_2bit, weights_4bit, scales = _make_case(*shape)
+        output = _run_train(hidden, weights_2bit, weights_4bit, scales)
+        assert output.shape == (0, shape[2])
+
+
+@pytest.mark.cuda_wf6af16_linear
+@requires_ascend
+@pytest.mark.parametrize("shape", [(3, 2052, 1100), (17, 2052, 1100), (65, 2052, 1100)])
+def test_cuda_wf6af16_linear_fast_path_unaligned(shape):
+    """Fast paths handle K/4 and M tails and both decode token-tile ranges."""
+    hidden, weights_2bit, weights_4bit, scales = _make_case(*shape)
+    _assert_train_close_to_ref(hidden, weights_2bit, weights_4bit, scales)
+
+
+@pytest.mark.cuda_wf6af16_linear
+@requires_ascend
+def test_cuda_wf6af16_linear_fast_path_chunks(monkeypatch):
+    """Output-channel chunking reuses scratch and writes strided output slices."""
+    module = sys.modules[flag_train.deepspeed.cuda_wf6af16_linear.__module__]
+    max_elems = 1_000_000
+    monkeypatch.setattr(module, "_FAST_PATH_MAX_WEIGHT_ELEMS", max_elems)
+    shape = (3, 2052, 1100)
+    # Fast path is selected (2.26M >= 1M) and needs >1 output-channel chunk.
+    assert shape[1] <= max_elems < shape[1] * shape[2]
+    assert max_elems // shape[1] < shape[2]
+    hidden, weights_2bit, weights_4bit, scales = _make_case(*shape)
+    _assert_train_close_to_ref(hidden, weights_2bit, weights_4bit, scales)
+
+
+@pytest.mark.cuda_wf6af16_linear
+@requires_ascend
+def test_cuda_wf6af16_linear_stream_scratch_cap(monkeypatch):
+    """Combined weight + activation stream scratch over the cap falls back safely."""
+    module = sys.modules[flag_train.deepspeed.cuda_wf6af16_linear.__module__]
+    shape = (3, 2052, 1100)
+    weight_elems = shape[1] * shape[2]
+    act_elems = shape[0] * shape[1]
+    cap = weight_elems + 1
+    assert weight_elems <= cap < weight_elems + act_elems
+    monkeypatch.setattr(module, "_FAST_PATH_MAX_WEIGHT_ELEMS", cap)
+    hidden, weights_2bit, weights_4bit, scales = _make_case(*shape)
+    _assert_train_close_to_ref(hidden, weights_2bit, weights_4bit, scales)
+
+
+@pytest.mark.cuda_wf6af16_linear
+@requires_ascend
+def test_cuda_wf6af16_linear_fast_path_odd_weight_offset():
+    """Unaligned contiguous weights_4bit falls back instead of failing the view."""
+    shape = (1, 4096, 512)
+    hidden, weights_2bit, weights_4bit, scales = _make_case(*shape)
+    base = torch.empty(
+        weights_4bit.numel() + 1, dtype=torch.uint8, device=weights_4bit.device
+    )
+    base[1:].copy_(weights_4bit.reshape(-1))
+    odd_weights = base[1:].view(weights_4bit.shape)
+    assert odd_weights.is_contiguous()
+    assert odd_weights.data_ptr() % 2 == 1
+    _assert_train_close_to_ref(hidden, weights_2bit, odd_weights, scales)
 
 
 def _active_gemm():
