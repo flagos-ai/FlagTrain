@@ -21,4 +21,10 @@ has all three.
 ``mixed_gemm`` is specialised here: the generic fused kernel cannot be pipelined
 on this backend's Triton and, unpipelined, stays 3-4x behind the vendor BLAS past
 L2.
+
+``loco_quantized_reduction`` is specialised here on the launch geometry: a
+16384-byte group fits in one pass instead of two (6-41% faster, median -32%), and
+this torch does not expose ``max_threads_per_block``, so the generic launcher
+caps every case at 8 warps where 16 measures 4-18% faster. The module's docstring
+has both.
 """
