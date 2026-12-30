@@ -114,7 +114,17 @@ def weighted_squared_relu_ref(x, weights=None, clamp_scale=None):
     # weights broadcast against the token dimension on 3D inputs too.
     ori_shape = x.shape
     flat = x.reshape(-1, ori_shape[-1])
-    if clamp_scale is not None:
+    if flag_train.vendor_name == "mthreads" and not flat.is_floating_point():
+        # MUSA MUDNN unary rejects integer relu/pow; torch.maximum with zero
+        # matches relu semantics and x * x matches pow(x, 2) including
+        # integer wraparound.
+        relu = torch.maximum(flat, torch.zeros_like(flat))
+        if clamp_scale is not None:
+            t = torch.tanh(relu.float() / clamp_scale)
+            act = torch.pow(clamp_scale * t, 2)
+        else:
+            act = relu * relu
+    elif clamp_scale is not None:
         t = torch.tanh(torch.relu(flat.float()) / clamp_scale)
         act = torch.pow(clamp_scale * t, 2)
     else:
