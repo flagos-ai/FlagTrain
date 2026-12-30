@@ -23,8 +23,13 @@ loaded, or on any other backend, there is no on-machine baseline: a torch compos
 (dequantize on device, then cuBLAS) is not timed, ``torch_op`` is ``None``, and
 ``--base-data`` is the only comparison. The report line says which case ran.
 
-``base.py`` hands the same args/kwargs to ``torch_op`` and to ``train_op``, so the two must
-have identical signatures; ``_call`` is what guarantees that here.
+``base.py`` hands the same args/kwargs to ``torch_op`` and to ``train_op``;
+``_call`` adapts each implementation's own convention (FlagTrain's function takes
+``num_bits``/``activation_raw`` as keyword-only, DeepSpeed's binding positionally).
+
+``test_mixed_gemm_perf`` sweeps all four epilogues (GELU/RELU/SiLU/IDENTITY) with
+and without bias; ``_SHAPES`` is a reduced representative set (decode, square, and
+wide-N shapes) rather than a fine-grained sweep.
 """
 
 import warnings
@@ -44,27 +49,24 @@ from .. import base
 # are the two axes: thin is where quantization should win, past L2 is where the
 # saved bandwidth can first turn into saved time.
 _SHAPES = [
-    # Thin: few tokens, wide weight -- the decoding shape, where the weight dominates traffic.
+    # Thin: few tokens, wide weight -- the decoding shape, where the weight
+    # dominates traffic. One int4 and one int8 shape.
     (1, 4096, 4096, 4),
-    (64, 4096, 4096, 4),
-    (1, 4096, 4096, 8),
     (64, 4096, 4096, 8),
-    # Square, walking past L2: fp16 weights are 2 MiB at 1024 cubed, 8 MiB at 2048 and
-    # 32 MiB at 4096, so a part with a 50 MB L2 stops fitting near 3072.
+    # Square: 1024 cubed stays in L2 on parts with ~50 MB; 4096 cubed does not.
     (1024, 1024, 1024, 4),
-    (2048, 2048, 2048, 4),
-    (4096, 4096, 4096, 4),
-    (1024, 1024, 1024, 8),
-    (2048, 2048, 2048, 8),
     (4096, 4096, 4096, 8),
-    # Wide and deep: many tokens, a long reduction, 16384 output columns.
-    (8192, 4096, 4096, 4),
+    # Wide and deep: many tokens and 16384 output columns.
     (2048, 4096, 16384, 4),
     (8192, 4096, 4096, 8),
-    (2048, 4096, 16384, 8),
 ]
 
-_ACT = 6  # IDENTITY: keep activation time out of the GEMM measurement
+# The runner instantiates four epilogues; every one is timed because the
+# activation is fused into the kernel and changes its cost.
+_ACTIVATIONS = [0, 1, 2, 6]
+_ACT_IDS = ["gelu", "relu", "silu", "identity"]
+
+_ACT = 6  # IDENTITY; used by the import-time probe call
 
 # Both: ``mixed_gemm.cu``'s ``ACT_DTYPE_SWITCH`` instantiates exactly these two.
 _DTYPES = [torch.float16, torch.bfloat16]
@@ -150,9 +152,11 @@ def _load_deepspeed_mixed_gemm():
     m = k = n = 128
     try:
         hidden = torch.randn(m, k, dtype=_DTYPE, device=runtime_device.name)
-        weight = torch.randint(
+        buffer = torch.randint(
             0, 256, (k, n // 2), dtype=torch.uint8, device=runtime_device.name
         )
+        # The binding's weight is the logical [k, n] view over the packed buffer.
+        weight = torch.as_strided(buffer, (k, n), (0, 1))
         scales = torch.rand(n, dtype=_DTYPE, device=runtime_device.name) + 0.1
         out = torch.empty(m, n, dtype=_DTYPE, device=runtime_device.name)
         op(out, hidden, weight, scales, None, 4, _ACT)
@@ -190,33 +194,42 @@ else:
 # ---------------------------------------------------------------------------
 
 
-def mixed_gemm_input_fn(shape, dtype, device):
+def mixed_gemm_input_fn(shape, dtype, device, activation_raw=_ACT, has_bias=False):
     """The inputs every implementation shares.
 
     A dict **inside a tuple**: ``base`` iterates the tuple to split args from kwargs,
     and iterating a bare dict would yield its keys instead. The shape is quantized
     once per yield and ``output`` is reused, since the operator writes it in place.
+    ``activation_raw`` and ``has_bias`` select the timed epilogue; the bias is a
+    per-output-channel ``[n]`` tensor (the only bias form the binding and this port
+    both define -- a scalar bias would be read as ``n`` elements).
     """
     m, k, n, num_bits = shape
     hidden = torch.randn(m, k, dtype=dtype, device=device)
     w = torch.randn(k, n, dtype=dtype, device=device)
     _, scales = quantize(w.cpu(), num_bits)
-    # Only the buffer's length matters to a timing: the kernel reads it through its own
-    # index arithmetic, and whether it reads the real layout is the tests' question.
-    packed = torch.randint(
+    # Only the buffer's footprint matters to a timing: the kernel reads it through its
+    # own index arithmetic, and whether it reads the real layout is the tests' question.
+    # At 4 bit the packed buffer is half as wide; the logical ``[k, n]`` view over it is
+    # what both this operator and the DeepSpeed binding take.
+    weight = torch.randint(
         0, 256, (k, n // (2 if num_bits == 4 else 1)), dtype=torch.uint8, device=device
     )
+    if num_bits == 4:
+        weight = torch.as_strided(weight, (k, n), (0, 1))
     scales = scales.to(device).to(dtype)
+    bias = torch.randn(n, dtype=dtype, device=device) * 0.1 if has_bias else None
     output = torch.empty(m, n, dtype=dtype, device=device)
 
     yield (
         {
             "hidden": hidden,
-            "weight": packed,
+            "weight": weight,
             "scales": scales,
-            "bias": None,
+            "bias": bias,
             "output": output,
             "num_bits": num_bits,
+            "activation_raw": activation_raw,
         },
     )
 
@@ -224,18 +237,22 @@ def mixed_gemm_input_fn(shape, dtype, device):
 def _call(op, **kwargs):
     """Hand the inputs to an implementation in the operator's own order.
 
-    Every implementation goes through here, which is what keeps their signatures
-    identical.
+    FlagTrain's function mirrors DeepSpeed's ``MixedGEMM.__call__`` for the first
+    five arguments and takes ``num_bits``/``activation_raw`` as required
+    keyword-only configuration; DeepSpeed's pybind binding keeps all seven
+    positional. Every implementation goes through here.
     """
-    return op(
+    args = (
         kwargs["output"],
         kwargs["hidden"],
         kwargs["weight"],
         kwargs["scales"],
         kwargs["bias"],
-        kwargs["num_bits"],
-        _ACT,
     )
+    activation_raw = kwargs.get("activation_raw", _ACT)
+    if op is mixed_gemm:
+        return op(*args, num_bits=kwargs["num_bits"], activation_raw=activation_raw)
+    return op(*args, kwargs["num_bits"], activation_raw)
 
 
 # ---------------------------------------------------------------------------
@@ -294,25 +311,36 @@ def _weight_bytes(shape, num_bits):
 
 
 @pytest.mark.mixed_gemm
-def test_mixed_gemm_perf():
+@pytest.mark.parametrize("has_bias", [False, True], ids=["no_bias", "bias"])
+@pytest.mark.parametrize("activation_raw", _ACTIVATIONS, ids=_ACT_IDS)
+def test_mixed_gemm_perf(activation_raw, has_bias):
     """Time the operator against the baseline. See the module docstring."""
+
+    def make_inputs(shape, dtype, device):
+        yield from mixed_gemm_input_fn(shape, dtype, device, activation_raw, has_bias)
+
     # The tier goes first, so a moved number says whether its baseline moved too.
     print(f"\nOracle: {_ORACLE}\nBaseline: {_BASELINE}")
-    print(f"  dtypes={[str(d) for d in _DTYPES]}  act=IDENTITY (id 6)")
-    print("  weight size per shape (int4/int8, and the fp16 it replaces):")
-    for shape in _SHAPES:
-        m, k, n, num_bits = shape
-        packed, fp16 = _weight_bytes(shape, num_bits)
-        print(
-            f"    {m}x{k}x{n} int{num_bits} {packed / (1 << 20):6.2f} MiB vs "
-            f"fp16 {fp16 / (1 << 20):6.2f} MiB ({fp16 / packed:.1f}x smaller)"
-        )
+    print(
+        f"  dtypes={[str(d) for d in _DTYPES]}  "
+        f"act={_ACT_IDS[_ACTIVATIONS.index(activation_raw)]} "
+        f"(id {activation_raw})  bias={has_bias}"
+    )
+    if activation_raw == _ACT and not has_bias:
+        print("  weight size per shape (int4/int8, and the fp16 it replaces):")
+        for shape in _SHAPES:
+            m, k, n, num_bits = shape
+            packed, fp16 = _weight_bytes(shape, num_bits)
+            print(
+                f"    {m}x{k}x{n} int{num_bits} {packed / (1 << 20):6.2f} MiB vs "
+                f"fp16 {fp16 / (1 << 20):6.2f} MiB ({fp16 / packed:.1f}x smaller)"
+            )
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
     bench = MixedGemmBenchmark(
-        input_fn=mixed_gemm_input_fn,
+        input_fn=make_inputs,
         op_name="mixed_gemm",
         # None when DeepSpeed is unavailable: a torch composition is not timed
         # as a baseline, so --base-data supplies the comparison.

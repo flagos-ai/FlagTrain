@@ -18,11 +18,19 @@ Port of DeepSpeed's ``mixed_gemm`` (``csrc/quantization/mixed_gemm.cpp`` and
 int4/int8 weight with a per-output-channel scale, dequantized in the kernel's operand
 fetch. ``weight`` arrives already quantized and packed in DeepSpeed's
 ``preprocess_weights_for_mixed_gemm`` layout (pinned by ``mixed_gemm_B_layout.h``); this
-operator performs no quantization.
+operator performs no quantization. The binding takes that buffer through its logical
+``[k, n]`` shape and reads it by pointer, so ``n`` is ``weight.size(1)`` at both widths
+and the weight's strides are never consulted; at 4 bit the view is not contiguous and
+covers only ``k * n / 2`` bytes.
 
 Deviations: the gated activations (``GEGLU``/``ReGLU``/``SiGLU``) are declared but rejected,
 as DeepSpeed's runner rejects them; the activation is selected by a ``tl.constexpr`` rather
 than at C++ template instantiation, which keeps one kernel instead of four.
+
+The public call signature mirrors DeepSpeed's ``MixedGEMM.__call__`` -- ``(output,
+hidden_states, weights, scales, biases=None)``. DeepSpeed keeps ``fp_dtype``, ``act_fn`` and
+``num_bits`` on the class instance; a function has no constructor, so ``num_bits`` and
+``activation_raw`` are required keyword-only arguments here.
 
 This is the generic implementation. A backend with a specialised kernel replaces this *name*
 through ``runtime.backend.SpecOpRegistrar`` when ``flag_train.deepspeed`` is imported, so
@@ -31,6 +39,7 @@ import the operator from there, not from this module.
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -194,13 +203,34 @@ def _check_launch_arguments(
     """Validate one ``mixed_gemm`` call and return ``(m, n, k)``.
 
     Shared with the backends that override the kernel, so no backend accepts a call another
-    one rejects. These reproduce the launcher's ``TORCH_CHECK``s; the device check is the one
-    addition.
+    one rejects. These reproduce the launcher's ``TORCH_CHECK``s plus the class-level
+    fp16/bf16 contract. The binding reinterprets the weight, scales and bias pointers without
+    checking their metadata, so the dtype, device and contiguity requirements it relies on are
+    checked here instead.
     """
     if num_bits not in (4, 8):
         raise ValueError(f"Data width must be 4 or 8, got {num_bits}")
     if output.dtype != hidden_states.dtype:
         raise ValueError("Output and hidden states must have the same dtype")
+    # ``ACT_DTYPE_SWITCH`` instantiates fp16 and bf16 only; anything else has no
+    # kernel (the binding would reinterpret fp32 as bf16).
+    if hidden_states.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(
+            "mixed_gemm supports fp16 and bf16 activations, got "
+            f"{hidden_states.dtype}"
+        )
+    # The binding reinterprets these pointers as the activation dtype; a different
+    # dtype would be read as garbage rather than rejected. The weight is unsigned
+    # offset-binary at both widths (one byte per element, or packed nibbles).
+    if weight.dtype != torch.uint8:
+        raise ValueError(
+            "weight must be uint8 offset-binary: one (q + 128) byte at 8 bits, "
+            "packed (q + 8) nibbles at 4 bits"
+        )
+    if scales.dtype != hidden_states.dtype:
+        raise ValueError("scales must have the activation dtype")
+    if bias is not None and bias.dtype != hidden_states.dtype:
+        raise ValueError("bias must have the activation dtype")
     if output.size(0) != hidden_states.size(0):
         raise ValueError("Token dimension mismatch")
 
@@ -208,7 +238,9 @@ def _check_launch_arguments(
     k = hidden_states.size(1)
     if weight.size(0) != k:
         raise ValueError("Weight dimension mismatch")
-    n = weight.size(1) * 2 if num_bits == 4 else weight.size(1)
+    # As in ``mixed_gemm.cu``: ``n`` is the weight's logical width at both bit widths.
+    # At 4 bit the packed buffer holds ``k * n / 2`` bytes behind that shape.
+    n = weight.size(1)
 
     if output.size(1) != n:
         raise ValueError(f"Output width {output.size(1)} does not match n={n}")
@@ -225,12 +257,15 @@ def _check_launch_arguments(
 
     # Against the runtime's name rather than a hard-coded "cuda": the same source runs
     # on npu and hcu. A CPU tensor is still rejected.
-    for name, tensor in (
+    tensors = [
         ("output", output),
         ("hidden_states", hidden_states),
         ("weight", weight),
         ("scales", scales),
-    ):
+    ]
+    if bias is not None:
+        tensors.append(("bias", bias))
+    for name, tensor in tensors:
         if tensor.device.type != runtime_device.name:
             raise ValueError(
                 f"mixed_gemm only supports {runtime_device.name} tensors, "
@@ -241,10 +276,16 @@ def _check_launch_arguments(
         raise ValueError("hidden_states must be contiguous")
     if not output.is_contiguous():
         raise ValueError("output must be contiguous")
-    # The preprocessed layout is a permutation of the weight's *bytes*, addressed
-    # flat, so the tensor's own 2-D shape carries no meaning here.
-    if not weight.is_contiguous():
-        raise ValueError("weight must be contiguous")
+    # The scales and bias are read through a flat pointer, so a strided view would
+    # silently gather the wrong elements; the binding never consults their strides.
+    if not scales.is_contiguous():
+        raise ValueError("scales must be contiguous")
+    if bias is not None and not bias.is_contiguous():
+        raise ValueError("bias must be contiguous")
+    # ``weight`` is deliberately not checked for contiguity: the binding addresses the
+    # preprocessed bytes by pointer, and at 4 bit the logical ``[k, n]`` view over a
+    # ``k * n / 2`` byte buffer is exactly the tensor DeepSpeed accepts -- a strided
+    # view by construction.
 
     return m, n, k
 
@@ -252,32 +293,31 @@ def _check_launch_arguments(
 def mixed_gemm(
     output,
     hidden_states,
-    weight,
+    weights,
     scales,
-    bias,
+    biases=None,
+    *,
     num_bits,
     activation_raw,
-    *,
-    BLOCK_M=None,
-    BLOCK_N=None,
-    BLOCK_K=None,
-    num_warps=None,
-    num_stages=None,
 ):
     """Mixed-precision GEMM with weight-only integer quantization.
 
-    ``output = act(hidden_states @ dequantize(weight) + bias)``, written into ``output`` in
-    place; ``hidden_states`` is never quantized.
+    ``output = act(hidden_states @ dequantize(weights) + biases)``, written into ``output``
+    in place; ``hidden_states`` is never quantized. The first five parameters follow
+    DeepSpeed's ``MixedGEMM.__call__``; ``num_bits`` and ``activation_raw`` are the class
+    configuration DeepSpeed stores on the instance, so they are required keyword-only here.
 
     Args:
         output (Tensor): ``[m, n]``, same dtype as ``hidden_states``; written in place.
         hidden_states (Tensor): activations ``[m, k]`` (fp16 or bf16).
-        weight (Tensor): packed quantized weight, ``[k, ceil(n/2)]`` uint8 for int4 or
-            ``[k, n]`` uint8 for int8.
+        weights (Tensor): packed quantized weight, exposed as DeepSpeed's logical
+            ``[k, n]`` uint8 view at both widths. At int4 the buffer behind it holds
+            ``k * n / 2`` bytes, so the view is not contiguous; its strides are
+            ignored, as the binding ignores them.
         scales (Tensor): ``[n]`` per-output-channel scales, in the activation dtype.
-        bias (Tensor or None): ``[n]`` bias, in the activation dtype.
-        num_bits (int): 4 or 8.
-        activation_raw (int): an ``ActivationType`` value.
+        biases (Tensor or None): ``[n]`` bias, in the activation dtype.
+        num_bits (int): 4 or 8 (keyword-only).
+        activation_raw (int): an ``ActivationType`` value (keyword-only).
 
     Returns:
         Tensor: ``output``, updated in place.
@@ -285,26 +325,27 @@ def mixed_gemm(
     logger.debug("TRAIN MIXED_GEMM")
 
     m, n, k = _check_launch_arguments(
-        output, hidden_states, weight, scales, bias, num_bits, activation_raw
+        output, hidden_states, weights, scales, biases, num_bits, activation_raw
     )
 
-    # Keyword-only and defaulted; overriding them is for measuring on a new part.
-    BLOCK_M = _DEFAULT_TILE["BLOCK_M"] if BLOCK_M is None else BLOCK_M
-    BLOCK_N = _DEFAULT_TILE["BLOCK_N"] if BLOCK_N is None else BLOCK_N
-    BLOCK_K = _DEFAULT_TILE["BLOCK_K"] if BLOCK_K is None else BLOCK_K
-    num_warps = _DEFAULT_TILE["num_warps"] if num_warps is None else num_warps
-    num_stages = _DEFAULT_TILE["num_stages"] if num_stages is None else num_stages
+    # Fixed tiles: the public argument list mirrors DeepSpeed's binding, which has
+    # no tuning knobs. Change ``_DEFAULT_TILE`` to measure a new part.
+    BLOCK_M = _DEFAULT_TILE["BLOCK_M"]
+    BLOCK_N = _DEFAULT_TILE["BLOCK_N"]
+    BLOCK_K = _DEFAULT_TILE["BLOCK_K"]
+    num_warps = _DEFAULT_TILE["num_warps"]
+    num_stages = _DEFAULT_TILE["num_stages"]
 
-    has_bias = bias is not None
+    has_bias = biases is not None
     # Only read when HAS_BIAS, so the output doubles as the stand-in pointer.
-    bias_in = bias if has_bias else output
+    bias_in = biases if has_bias else output
 
     grid = (triton.cdiv(m, BLOCK_M), triton.cdiv(n, BLOCK_N))
     with torch_device_fn.device(hidden_states.device):
         mixed_gemm_kernel[grid](
             output,
             hidden_states,
-            weight,
+            weights,
             scales,
             bias_in,
             m,

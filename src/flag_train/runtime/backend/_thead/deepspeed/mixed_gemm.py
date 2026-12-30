@@ -327,31 +327,27 @@ def _mixed_gemm_unpacked(
 def mixed_gemm(
     output,
     hidden_states,
-    weight,
+    weights,
     scales,
-    bias,
+    biases=None,
+    *,
     num_bits,
     activation_raw,
-    *,
-    BLOCK_M=None,
-    BLOCK_N=None,
-    BLOCK_K=None,
-    num_warps=None,
-    num_stages=None,
 ):
     """Mixed-precision GEMM with weight-only integer quantization."""
     logger.debug("TRAIN_THEAD MIXED_GEMM")
+
+    # DeepSpeed-aligned public names; the helpers below keep the original ones.
+    weight = weights
+    bias = biases
 
     m, n, k = _check_launch_arguments(
         output, hidden_states, weight, scales, bias, num_bits, activation_raw
     )
 
-    # A pinned tile means a measurement; the generic entry already handles that case.
-    tile = None
-    if BLOCK_M is None and BLOCK_N is None and BLOCK_K is None:
-        tile = _flat_tile(m, n, k)
-        if tile is not None and m > 128 and n % 128 == 0:
-            tile = dict(_WIDE_TILE)
+    tile = _flat_tile(m, n, k)
+    if tile is not None and m > 128 and n % 128 == 0:
+        tile = dict(_WIDE_TILE)
     if tile is None:
         return _generic_mixed_gemm(
             output,
@@ -359,13 +355,8 @@ def mixed_gemm(
             weight,
             scales,
             bias,
-            num_bits,
-            activation_raw,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            BLOCK_K=BLOCK_K,
-            num_warps=num_warps,
-            num_stages=num_stages,
+            num_bits=num_bits,
+            activation_raw=activation_raw,
         )
 
     has_bias = bias is not None
