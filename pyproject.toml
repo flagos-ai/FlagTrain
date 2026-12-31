@@ -30,7 +30,7 @@ Issues = "https://github.com/flagos-ai/FlagTrain/issues"
 # extra with `uv pip install -e ".[nvidia]"` so [tool.uv].exclude-dependencies
 # prevents DeepSpeed from replacing them. pip does not support this policy.
 nvidia = [
-    "deepspeed==0.19.8",
+    "deepspeed==0.20.4",
     "deepspeed-kernels",
 ]
 
