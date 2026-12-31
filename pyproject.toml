@@ -36,7 +36,7 @@ nvidia = [
 
 ascend = [
     "decorator==5.1.1",
-    "attrs==24.2.0",
+    "attrs==26.1.0",
     "psutil==6.0.0",
     "pandas==2.3.2",
 ]
